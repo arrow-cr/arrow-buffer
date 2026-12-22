@@ -191,4 +191,282 @@ describe Arrow::ValidityBitmap do
       pool.peak_bytes.should eq(0_i64)
     end
   end
+
+  it "validates constructor invariants and rejects out-of-bounds bitmaps" do
+    with_checked_pool do |pool|
+      buf = Arrow::AlignedBuffer.allocate(2, pool: pool, zero: true)
+      begin
+        expect_raises(ArgumentError) { Arrow::ValidityBitmap.new(buf, -1, 8) }
+        expect_raises(ArgumentError) { Arrow::ValidityBitmap.new(buf, 0, -1) }
+        expect_raises(Arrow::IndexOutOfBoundsError) { Arrow::ValidityBitmap.new(buf, 0, 17) }
+        expect_raises(Arrow::IndexOutOfBoundsError) { Arrow::ValidityBitmap.new(buf, 9, 8) }
+
+        # Exact-fit non-8-byte-multiple buffer (2 bytes = 16 bits): safe word reads
+        buf.data_ptr[0] = 0b1010_1100_u8
+        buf.data_ptr[1] = 0b0011_0101_u8
+        bm = Arrow::ValidityBitmap.new(buf.retain, 0, 16)
+        bm.valid_count.should eq(8)
+        bm.null_count.should eq(8)
+
+        inv = bm.bitwise_not(pool)
+        inv.valid_count.should eq(8)
+        16.times { |i| inv.valid?(i).should eq(!bm.valid?(i)) }
+
+        and_bm = bm.bitwise_and(inv, pool)
+        and_bm.valid_count.should eq(0)
+
+        or_bm = bm.bitwise_or(inv, pool)
+        or_bm.valid_count.should eq(16)
+
+        or_bm.release
+        and_bm.release
+        inv.release
+        bm.release
+      ensure
+        buf.release
+      end
+    end
+  end
+
+  it "computes bitwise ops accurately for unaligned non-zero bit offsets across word boundaries" do
+    with_checked_pool do |pool|
+      bools_a = Array(Bool).new(260) { |i| (i * 7 + 1) % 3 != 0 }
+      bools_b = Array(Bool).new(260) { |i| (i * 5 + 2) % 4 != 0 }
+      bm_a = Arrow::ValidityBitmap.from_bools(bools_a, pool: pool)
+      bm_b = Arrow::ValidityBitmap.from_bools(bools_b, pool: pool)
+
+      # Different non-zero bit offsets crossing multiple 64-bit boundaries
+      s_a = bm_a.slice(5, 195)
+      s_b = bm_b.slice(13, 195)
+
+      and_bm = s_a.bitwise_and(s_b, pool)
+      or_bm = s_a.bitwise_or(s_b, pool)
+      not_bm = s_a.bitwise_not(pool)
+
+      195.times do |i|
+        a = bools_a[5 + i]
+        b = bools_b[13 + i]
+        and_bm.valid?(i).should eq(a && b)
+        or_bm.valid?(i).should eq(a || b)
+        not_bm.valid?(i).should eq(!a)
+      end
+
+      not_bm.release
+      or_bm.release
+      and_bm.release
+      s_b.release
+      s_a.release
+      bm_b.release
+      bm_a.release
+    end
+  end
+
+  it "supports concurrent ValidityBitmap#null_count without data races" do
+    with_checked_pool do |pool|
+      bools = Array(Bool).new(1024) { |i| i % 5 != 0 }
+      bm = Arrow::ValidityBitmap.from_bools(bools, pool: pool)
+      sliced = bm.slice(3, 900)
+      expected_nulls = bools[3, 900].count(false)
+
+      ctx = Fiber::ExecutionContext::Parallel.new("test-null-count", maximum: 4)
+      done = Channel(Int32).new(8)
+      8.times do
+        ctx.spawn do
+          done.send(sliced.null_count)
+        end
+      end
+      8.times { done.receive.should eq(expected_nulls) }
+
+      sliced.release
+      bm.release
+    end
+  end
+
+  it "supports append_valid_run, append_null_run, and append_bitmap on ValidityBitmapBuilder" do
+    with_checked_pool do |pool|
+      # All-valid run stays lazy (0 bytes allocated)
+      lazy = Arrow::ValidityBitmapBuilder.new(0, pool: pool)
+      lazy.append_valid_run(200)
+      lazy.finish.should be_nil
+      pool.peak_bytes.should eq(0_i64)
+
+      # Mixed runs + sliced bitmap blitting at unaligned offsets
+      src_bools = Array(Bool).new(150) { |i| i % 4 != 1 }
+      src_bm = Arrow::ValidityBitmap.from_bools(src_bools, pool: pool)
+      src_slice = src_bm.slice(7, 130)
+
+      all_valid_src = Arrow::ValidityBitmap.new_filled(33, true, pool: pool)
+      all_null_src = Arrow::ValidityBitmap.new_filled(19, false, pool: pool)
+
+      b = Arrow::ValidityBitmapBuilder.new(0, pool: pool)
+      expected = [] of Bool
+
+      b.append_valid_run(11)
+      11.times { expected << true }
+
+      b.append_null_run(5)
+      5.times { expected << false }
+
+      b.append_valid_run(73)
+      73.times { expected << true }
+
+      b.append_bitmap(src_slice)
+      130.times { |i| expected << src_bools[7 + i] }
+
+      b.append_bitmap(all_valid_src)
+      33.times { expected << true }
+
+      b.append_bitmap(all_null_src)
+      19.times { expected << false }
+
+      b.append_valid_run(3)
+      3.times { expected << true }
+
+      out = b.finish.not_nil!
+      out.length.should eq(expected.size)
+      out.null_count.should eq(expected.count(false))
+      expected.each_with_index { |v, i| out.valid?(i).should eq(v) }
+
+      out.release
+      all_null_src.release
+      all_valid_src.release
+      src_slice.release
+      src_bm.release
+    end
+  end
+end
+
+describe "MemoryPool, AlignedBuffer & TypedBufferBuilder regressions" do
+  it "uses zero-cost 64-byte aligned sentinel for 0-byte buffers" do
+    with_checked_pool do |pool|
+      buf = Arrow::AlignedBuffer.allocate(0, pool: pool)
+      (buf.data_ptr.address % 64).should eq(0)
+      buf.byte_length.should eq(0_i64)
+      buf.capacity.should eq(0_i64)
+      pool.used_bytes.should eq(0_i64)
+      pool.live_allocations.should eq(0_i64)
+      pool.peak_bytes.should eq(0_i64)
+
+      sub = buf.slice(0, 0)
+      ret = buf.retain
+      sub.release
+      ret.release
+      buf.release
+    end
+  end
+
+  it "guards aligned_capacity against Int64 overflow" do
+    with_checked_pool do |pool|
+      expect_raises(OverflowError) do
+        pool.allocate_raw(Int64::MAX)
+      end
+      expect_raises(OverflowError) do
+        pool.allocate_raw(Int64::MAX - 10_i64)
+      end
+    end
+  end
+
+  it "enforces max_cache_bytes strictly under concurrent cross-bucket releases" do
+    pool = Arrow::MemoryPool.new(limit_bytes: nil, max_cache_bytes: 4096_i64)
+    begin
+      ctx = Fiber::ExecutionContext::Parallel.new("test-cache-cap", maximum: 4)
+      done = Channel(Nil).new(4)
+      sizes = [128_i64, 256_i64, 512_i64, 1024_i64]
+
+      4.times do |worker|
+        ctx.spawn do
+          sz = sizes[worker]
+          100.times do
+            b = Arrow::AlignedBuffer.allocate(sz, pool: pool)
+            b.release
+            pool.cached_bytes.should be <= 4096_i64
+          end
+          done.send(nil)
+        end
+      end
+      4.times { done.receive }
+      pool.cached_bytes.should be <= 4096_i64
+      pool.used_bytes.should eq(0_i64)
+      pool.live_allocations.should eq(0_i64)
+    ensure
+      pool.trim_cache
+    end
+  end
+
+  it "makes MemoryReservation thread-safe across concurrent fibers" do
+    with_checked_pool do |pool|
+      res = Arrow::MemoryReservation.new(pool)
+      ctx = Fiber::ExecutionContext::Parallel.new("test-res", maximum: 4)
+      done = Channel(Nil).new(4)
+
+      4.times do
+        ctx.spawn do
+          100.times do
+            res.grow(64_i64)
+            res.shrink(32_i64)
+          end
+          done.send(nil)
+        end
+      end
+      4.times { done.receive }
+      res.bytes.should eq(4_i64 * 100_i64 * 32_i64)
+      pool.used_bytes.should eq(res.bytes)
+      res.release
+      res.bytes.should eq(0_i64)
+    end
+  end
+
+  it "rejects slice and retain on released AlignedBuffer and validates as_slice alignment & bounds" do
+    with_checked_pool do |pool|
+      buf = Arrow::AlignedBuffer.allocate(32, pool: pool, zero: true)
+      buf.as_ptr(Int64)[0] = 11_i64
+      buf.as_ptr(Int64)[1] = 22_i64
+
+      s = buf.as_slice(Int64)
+      s.size.should eq(4)
+      s[0].should eq(11_i64)
+      s[1].should eq(22_i64)
+
+      s2 = buf.as_slice(Int64, 2)
+      s2.size.should eq(2)
+      s2[1].should eq(22_i64)
+
+      expect_raises(Arrow::IndexOutOfBoundsError) { buf.as_slice(Int64, 5) }
+
+      # Unaligned slice (offset 1) must fail alignment check for Int64
+      unaligned = buf.slice(1, 16)
+      expect_raises(ArgumentError) { unaligned.as_slice(Int64) }
+      unaligned.release
+
+      buf.release
+      expect_raises(Arrow::Error) { buf.slice(0, 8) }
+      expect_raises(Arrow::Error) { buf.retain }
+    end
+  end
+
+  it "supports TypedBufferBuilder(T) with single-branch append, append_slice, indexing, and truncate" do
+    with_checked_pool do |pool|
+      tb = Arrow::TypedBufferBuilder(Int64).new(4, pool: pool)
+      100.times { |i| tb.append(i.to_i64 * 10_i64) }
+      tb.size.should eq(100)
+      tb.byte_length.should eq(800_i64)
+      tb[5].should eq(50_i64)
+      tb[5] = 555_i64
+      tb[5].should eq(555_i64)
+      expect_raises(Arrow::IndexOutOfBoundsError) { tb[-1] }
+      expect_raises(Arrow::IndexOutOfBoundsError) { tb[100] }
+
+      extra = Slice[1000_i64, 2000_i64, 3000_i64]
+      tb.append_slice(extra)
+      tb.size.should eq(103)
+      tb.as_slice[102].should eq(3000_i64)
+
+      tb.truncate(10)
+      tb.size.should eq(10)
+
+      buf = tb.finish
+      buf.as_slice(Int64).to_a.should eq([0_i64, 10_i64, 20_i64, 30_i64, 40_i64, 555_i64, 60_i64, 70_i64, 80_i64, 90_i64])
+      buf.release
+    end
+  end
 end

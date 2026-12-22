@@ -19,6 +19,18 @@ module Arrow
   # Arrow and SIMD (NEON/AVX2/AVX-512) alignment in bytes.
   ALIGNMENT = 64_i64
 
+  # Shared 64-byte aligned, zero-initialized sentinel allocation for 0-byte buffers.
+  # Never freed; avoids OS allocator and slab mutex overhead for empty buffers.
+  EMPTY_BUFFER_PTR = begin
+    raw = Pointer(Void).null
+    rc = AlignedLibC.posix_memalign(pointerof(raw), ALIGNMENT.to_u64, ALIGNMENT.to_u64)
+    if rc != 0 || raw.null?
+      raise MemoryLimitError.new(ALIGNMENT, 0_i64, 0_i64, "Failed to allocate empty buffer sentinel")
+    end
+    AlignedLibC.memset(raw, 0, ALIGNMENT.to_u64)
+    raw.as(Pointer(UInt8))
+  end
+
   # Tracks and bounds off-GC columnar memory allocations.
   #
   # Supports:
@@ -68,11 +80,11 @@ module Arrow
     end
 
     def peak_bytes : Int64
-      @peak_bytes.get
+      @peak_bytes.get(:relaxed)
     end
 
     def live_allocations : Int64
-      @live_allocations.get
+      @live_allocations.get(:relaxed)
     end
 
     def cached_bytes : Int64
@@ -84,11 +96,11 @@ module Arrow
     end
 
     def slab_hits : Int64
-      @slab_hits.get
+      @slab_hits.get(:relaxed)
     end
 
     def slab_misses : Int64
-      @slab_misses.get
+      @slab_misses.get(:relaxed)
     end
 
     # Reserves `bytes` against this pool's accounting & optional limit.
@@ -107,6 +119,7 @@ module Arrow
     # Returns `{pointer, actual_capacity}`.
     def allocate_raw(min_bytes : Int64, zero : Bool = false) : {Pointer(UInt8), Int64}
       raise ArgumentError.new("Cannot allocate negative size: #{min_bytes}") if min_bytes < 0
+      return {EMPTY_BUFFER_PTR, 0_i64} if min_bytes == 0
 
       capacity = aligned_capacity(min_bytes)
       reserve_internal(capacity, trim_excess_cache: false)
@@ -126,7 +139,7 @@ module Arrow
 
       fresh_mmap = false
       if ptr.null?
-        @slab_misses.add(1_i64)
+        @slab_misses.add(1_i64, :relaxed)
         # Strictly enforce `limit_bytes` across live + cached OS memory before
         # asking the OS allocator for fresh bytes.
         if limit = @limit_bytes
@@ -150,7 +163,7 @@ module Arrow
         end
         ptr = raw.as(Pointer(UInt8))
       else
-        @slab_hits.add(1_i64)
+        @slab_hits.add(1_i64, :relaxed)
       end
 
       # Fresh anonymous mmap pages are guaranteed zero-filled by the OS kernel.
@@ -158,36 +171,40 @@ module Arrow
         AlignedLibC.memset(ptr.as(Void*), 0, capacity.to_u64)
       end
 
-      @live_allocations.add(1_i64)
+      @live_allocations.add(1_i64, :relaxed)
       {ptr, capacity}
     end
 
     # Returns an allocation explicitly from application/operator code.
     # Recycles into the slab cache when eligible.
     def deallocate_raw(ptr : Pointer(UInt8), capacity : Int64) : Nil
-      return if ptr.null?
+      return if ptr.null? || capacity <= 0 || ptr == EMPTY_BUFFER_PTR
 
-      @live_allocations.sub(1_i64)
+      @live_allocations.sub(1_i64, :relaxed)
       unreserve(capacity)
 
       bucket = slab_bucket_for(capacity)
       if bucket && @max_cache_bytes > 0 && capacity <= @max_cache_bytes
-        cached = false
-        @slab_mutexes[bucket].synchronize do
-          next_cached = @cached_bytes.get + capacity
-          within_cache_cap = next_cached <= @max_cache_bytes
-          within_limit = if limit = @limit_bytes
-                           (@used_bytes.get + next_cached) <= limit
-                         else
-                           true
-                         end
-          if within_cache_cap && within_limit
-            @slabs[bucket] << ptr
-            @cached_bytes.add(capacity)
-            cached = true
+        reserved_cache = false
+        loop do
+          cur_cached = @cached_bytes.get
+          next_cached = cur_cached + capacity
+          break if next_cached > @max_cache_bytes
+          if limit = @limit_bytes
+            break if (@used_bytes.get + next_cached) > limit
+          end
+          _, swapped = @cached_bytes.compare_and_set(cur_cached, next_cached)
+          if swapped
+            reserved_cache = true
+            break
           end
         end
-        return if cached
+        if reserved_cache
+          @slab_mutexes[bucket].synchronize do
+            @slabs[bucket] << ptr
+          end
+          return
+        end
       end
 
       os_free(ptr, capacity)
@@ -196,9 +213,9 @@ module Arrow
     # Finalizer-safe deallocation path: NEVER acquires a mutex (avoids Boehm GC
     # finalizer deadlocks). Always frees directly to OS/libc and updates atomics.
     def deallocate_raw_from_finalizer(ptr : Pointer(UInt8), capacity : Int64) : Nil
-      return if ptr.null?
+      return if ptr.null? || capacity <= 0 || ptr == EMPTY_BUFFER_PTR
 
-      @live_allocations.sub(1_i64)
+      @live_allocations.sub(1_i64, :relaxed)
       unreserve(capacity)
       os_free(ptr, capacity)
     end
@@ -290,8 +307,7 @@ module Arrow
         trimmed_on_pressure = false
         loop do
           current = @used_bytes.get
-          next_val = current + bytes
-          if next_val > limit
+          if bytes > limit || current > limit - bytes
             if !trimmed_on_pressure && @cached_bytes.get > 0
               trimmed_on_pressure = true
               trim_cache
@@ -299,6 +315,7 @@ module Arrow
             end
             raise MemoryLimitError.new(bytes, current, limit)
           end
+          next_val = current + bytes
           _, swapped = @used_bytes.compare_and_set(current, next_val)
           if swapped
             update_peak(next_val)
@@ -325,19 +342,23 @@ module Arrow
 
     private def update_peak(current : Int64) : Nil
       loop do
-        peak = @peak_bytes.get
+        peak = @peak_bytes.get(:relaxed)
         break if current <= peak
-        _, swapped = @peak_bytes.compare_and_set(peak, current)
+        _, swapped = @peak_bytes.compare_and_set(peak, current, :relaxed, :relaxed)
         break if swapped
       end
     end
 
     # Rounds requested byte size up to power-of-two slab size (up to 8 MiB,
     # unless rounding would exceed `limit_bytes` for >1 MiB allocations)
-    # or next 64-byte multiple above that. Minimum allocation is 64 bytes.
+    # or next 64-byte multiple above that. Minimum non-zero allocation is 64 bytes.
     @[AlwaysInline]
     private def aligned_capacity(min_bytes : Int64) : Int64
+      return 0_i64 if min_bytes == 0
       return ALIGNMENT if min_bytes <= ALIGNMENT
+      if min_bytes > Int64::MAX - ALIGNMENT + 1
+        raise OverflowError.new("Requested allocation size #{min_bytes} overflows 64-byte aligned Int64 capacity")
+      end
 
       max_slab = 1_i64 << MAX_SLAB_SHIFT
       if min_bytes <= max_slab
@@ -372,36 +393,47 @@ module Arrow
   end
 
   # Scoped manual reservation for non-buffer operator structures (e.g., hash
-  # table metadata or spill staging).
+  # table metadata or spill staging). Thread-safe via atomic byte accounting.
   class MemoryReservation
     getter pool : MemoryPool
-    getter bytes : Int64 = 0_i64
+
+    @bytes = Atomic(Int64).new(0_i64)
 
     def initialize(@pool : MemoryPool)
+    end
+
+    def bytes : Int64
+      @bytes.get
     end
 
     def grow(delta : Int64) : Nil
       return if delta <= 0
       @pool.reserve(delta)
-      @bytes += delta
+      @bytes.add(delta)
     end
 
     def shrink(delta : Int64) : Nil
       return if delta <= 0
-      actual = delta > @bytes ? @bytes : delta
-      @bytes -= actual
-      @pool.unreserve(actual)
+      loop do
+        cur = @bytes.get
+        return if cur <= 0
+        actual = delta > cur ? cur : delta
+        _, swapped = @bytes.compare_and_set(cur, cur - actual)
+        if swapped
+          @pool.unreserve(actual)
+          return
+        end
+      end
     end
 
     def release : Nil
-      return if @bytes == 0
-      @pool.unreserve(@bytes)
-      @bytes = 0_i64
+      prev = @bytes.swap(0_i64)
+      @pool.unreserve(prev) if prev > 0
     end
 
     def finalize
-      @pool.unreserve(@bytes) if @bytes > 0
-      @bytes = 0_i64
+      prev = @bytes.swap(0_i64)
+      @pool.unreserve(prev) if prev > 0
     end
   end
 end

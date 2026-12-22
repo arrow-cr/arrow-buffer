@@ -15,35 +15,32 @@ module Arrow
 
     @refcount : Atomic(Int32)
 
+    def self.empty(pool : MemoryPool = MemoryPool.default) : RawAllocation
+      new(EMPTY_BUFFER_PTR, 0_i64, pool)
+    end
+
     def initialize(@pointer : Pointer(UInt8), @capacity : Int64, @pool : MemoryPool)
       @refcount = Atomic(Int32).new(1)
     end
 
     @[AlwaysInline]
     def refcount : Int32
-      @refcount.get
+      @refcount.get(:relaxed)
     end
 
     @[AlwaysInline]
     def retain : Nil
-      prev = @refcount.add(1)
+      prev = @refcount.add(1, :relaxed)
       raise Error.new("Attempted to retain a freed RawAllocation") if prev <= 0
     end
 
     @[AlwaysInline]
     def release : Nil
-      prev = @refcount.sub(1)
+      prev = @refcount.sub(1, :acquire_release)
       if prev == 1
         ptr = @pointer
         @pointer = Pointer(UInt8).null
-        {% unless flag?(:gc_none) %}
-          LibGC.register_finalizer_ignore_self(
-            self.as(Void*),
-            LibGC::Finalizer.new(Pointer(Void).null, Pointer(Void).null),
-            nil, nil, nil
-          )
-        {% end %}
-        @pool.deallocate_raw(ptr, @capacity)
+        @pool.deallocate_raw(ptr, @capacity) unless ptr.null? || @capacity <= 0
       elsif prev <= 0
         raise Error.new("Double release detected on RawAllocation")
       end
@@ -55,7 +52,7 @@ module Arrow
       ptr = @pointer
       return if ptr.null?
       @pointer = Pointer(UInt8).null
-      @pool.deallocate_raw_from_finalizer(ptr, @capacity)
+      @pool.deallocate_raw_from_finalizer(ptr, @capacity) if @capacity > 0
     end
 
     def finalize
@@ -83,6 +80,7 @@ module Arrow
     ) : AlignedBuffer
       len = byte_length.to_i64
       raise ArgumentError.new("Negative buffer length: #{len}") if len < 0
+      return new(RawAllocation.empty(pool), 0_i64, 0_i64) if len == 0
 
       ptr, cap = pool.allocate_raw(len, zero: zero)
       alloc = RawAllocation.new(ptr, cap, pool)
@@ -100,14 +98,25 @@ module Arrow
     def initialize(@allocation : RawAllocation, byte_offset : Int, byte_length : Int)
       @byte_offset = byte_offset.to_i64
       @byte_length = byte_length.to_i64
+      if @byte_offset < 0 || @byte_length < 0
+        raise ArgumentError.new("Negative buffer offset/length: offset=#{@byte_offset}, length=#{@byte_length}")
+      end
+      if @byte_offset > @allocation.capacity || @byte_length > @allocation.capacity - @byte_offset
+        raise IndexOutOfBoundsError.new(
+          "Buffer view [#{@byte_offset}, #{@byte_offset + @byte_length}) exceeds allocation capacity #{@allocation.capacity}"
+        )
+      end
     end
 
     def size : Int32
+      if @byte_length > Int32::MAX
+        raise OverflowError.new("AlignedBuffer byte_length #{@byte_length} exceeds Int32::MAX")
+      end
       @byte_length.to_i32
     end
 
     def released? : Bool
-      @released.get
+      @released.get(:acquire)
     end
 
     def pool : MemoryPool
@@ -130,18 +139,59 @@ module Arrow
       data_ptr.as(Pointer(T))
     end
 
+    # Returns a typed Crystal `Slice(T)` viewing this buffer (no copy).
+    # Verifies pointer alignment for `T` and byte-length bounds.
+    # Valid only while this `AlignedBuffer` remains live.
+    @[AlwaysInline]
+    def as_slice(type : T.class, count : Int32? = nil) : Slice(T) forall T
+      ptr = data_ptr
+      align = alignof(T).to_u64
+      if align > 1_u64 && (ptr.address & (align - 1_u64)) != 0_u64
+        raise ArgumentError.new(
+          "AlignedBuffer pointer 0x#{ptr.address.to_s(16)} is not aligned to #{align} bytes for #{T}"
+        )
+      end
+
+      elem_size = sizeof(T).to_i64
+      if c = count
+        raise ArgumentError.new("Negative slice count: #{c}") if c < 0
+        needed = c.to_i64 * elem_size
+        if needed > @byte_length
+          raise IndexOutOfBoundsError.new(
+            "Requested #{c} elements (#{needed} bytes) exceeds buffer byte_length #{@byte_length}"
+          )
+        end
+        Slice(T).new(ptr.as(Pointer(T)), c)
+      else
+        if elem_size == 0
+          raise ArgumentError.new("Cannot create slice of zero-sized type #{T}")
+        end
+        if (@byte_length % elem_size) != 0
+          raise ArgumentError.new(
+            "AlignedBuffer byte_length #{@byte_length} is not a multiple of sizeof(#{T}) (#{elem_size})"
+          )
+        end
+        elem_count = @byte_length // elem_size
+        if elem_count > Int32::MAX
+          raise OverflowError.new("Element count #{elem_count} exceeds Int32::MAX")
+        end
+        Slice(T).new(ptr.as(Pointer(T)), elem_count.to_i32)
+      end
+    end
+
     # Returns a Crystal `Bytes` slice viewing this buffer (no copy).
     # Valid only while this `AlignedBuffer` remains live.
     @[AlwaysInline]
     def to_slice : Bytes
-      Bytes.new(data_ptr, @byte_length.to_i32)
+      Bytes.new(data_ptr, size)
     end
 
     # Zero-copy sub-view sharing the same `RawAllocation`.
     def slice(offset : Int, length : Int) : AlignedBuffer
+      raise Error.new("Cannot slice a released AlignedBuffer") if @released.get(:acquire)
       off = offset.to_i64
       len = length.to_i64
-      if off < 0 || len < 0 || off + len > @byte_length
+      if off < 0 || len < 0 || off > @byte_length || len > @byte_length - off
         raise IndexOutOfBoundsError.new(
           "Buffer slice [#{off}, #{off + len}) out of bounds for length #{@byte_length}"
         )
@@ -153,6 +203,7 @@ module Arrow
 
     # Returns a new `AlignedBuffer` handle referencing the exact same range.
     def retain : AlignedBuffer
+      raise Error.new("Cannot retain a released AlignedBuffer") if @released.get(:acquire)
       @allocation.retain
       AlignedBuffer.new(@allocation, @byte_offset, @byte_length)
     end
@@ -160,7 +211,7 @@ module Arrow
     # Explicitly releases this handle, immediately recycling the underlying
     # memory into the `MemoryPool` when the last handle drops.
     def release : Nil
-      return if @released.swap(true)
+      return if @released.swap(true, :acquire_release)
       @allocation.release
     end
   end
@@ -177,6 +228,7 @@ module Arrow
 
     def initialize(initial_capacity : Int = 64, @pool : MemoryPool = MemoryPool.default)
       cap_req = initial_capacity.to_i64
+      raise ArgumentError.new("Negative BufferBuilder initial_capacity: #{cap_req}") if cap_req < 0
       if cap_req > 0
         ptr, cap = @pool.allocate_raw(cap_req, zero: false)
         @allocation = RawAllocation.new(ptr, cap, @pool)
@@ -185,6 +237,9 @@ module Arrow
     end
 
     def size : Int32
+      if @byte_length > Int32::MAX
+        raise OverflowError.new("BufferBuilder byte_length #{@byte_length} exceeds Int32::MAX")
+      end
       @byte_length.to_i32
     end
 
@@ -193,16 +248,27 @@ module Arrow
       if alloc = @allocation
         alloc.pointer
       else
-        Pointer(UInt8).null
+        EMPTY_BUFFER_PTR
       end
     end
 
     @[AlwaysInline]
     def ensure_capacity(additional : Int) : Nil
-      needed = @byte_length + additional.to_i64
+      add_i64 = additional.to_i64
+      return if add_i64 <= 0
+      if add_i64 > Int64::MAX - @byte_length
+        raise OverflowError.new("BufferBuilder capacity overflow: #{@byte_length} + #{add_i64}")
+      end
+      needed = @byte_length + add_i64
       return if needed <= @capacity
 
-      new_cap = @capacity == 0 ? 64_i64 : @capacity * 2
+      new_cap = if @capacity == 0
+                  64_i64
+                elsif @capacity > Int64::MAX // 2
+                  needed
+                else
+                  @capacity * 2
+                end
       new_cap = needed if new_cap < needed
 
       ptr, actual_cap = @pool.allocate_raw(new_cap, zero: false)
@@ -259,7 +325,12 @@ module Arrow
       @capacity = 0_i64
 
       if alloc
-        AlignedBuffer.new(alloc, 0_i64, len)
+        if len == 0
+          alloc.release
+          AlignedBuffer.allocate(0_i64, pool: @pool)
+        else
+          AlignedBuffer.new(alloc, 0_i64, len)
+        end
       else
         AlignedBuffer.allocate(0_i64, pool: @pool)
       end
@@ -272,6 +343,179 @@ module Arrow
         @capacity = 0_i64
         alloc.release
       end
+    end
+  end
+
+  # Growable, typed off-GC element builder backed by a 64-byte aligned `RawAllocation`.
+  #
+  # Eliminates untyped byte offset bookkeeping and `memcpy` overhead on hot append
+  # paths via a direct typed `Pointer(T)` and single-branch `grow` check.
+  class TypedBufferBuilder(T)
+    getter pool : MemoryPool
+
+    @allocation : RawAllocation? = nil
+    @ptr : Pointer(T) = Pointer(T).null
+    @length : Int32 = 0
+    @capacity : Int32 = 0
+
+    def initialize(initial_capacity : Int32 = 64, @pool : MemoryPool = MemoryPool.default)
+      raise ArgumentError.new("Negative TypedBufferBuilder initial_capacity: #{initial_capacity}") if initial_capacity < 0
+      if initial_capacity > 0
+        elem_size = sizeof(T).to_i64
+        byte_req = initial_capacity.to_i64 * elem_size
+        raw, actual_cap = @pool.allocate_raw(byte_req, zero: false)
+        @allocation = RawAllocation.new(raw, actual_cap, @pool)
+        @ptr = raw.as(Pointer(T))
+        @capacity = Math.min(actual_cap // elem_size, Int32::MAX.to_i64).to_i32
+      end
+    end
+
+    @[AlwaysInline]
+    def size : Int32
+      @length
+    end
+
+    @[AlwaysInline]
+    def length : Int32
+      @length
+    end
+
+    @[AlwaysInline]
+    def capacity : Int32
+      @capacity
+    end
+
+    @[AlwaysInline]
+    def empty? : Bool
+      @length == 0
+    end
+
+    @[AlwaysInline]
+    def byte_length : Int64
+      @length.to_i64 * sizeof(T).to_i64
+    end
+
+    @[AlwaysInline]
+    def data_ptr : Pointer(T)
+      @ptr.null? ? EMPTY_BUFFER_PTR.as(Pointer(T)) : @ptr
+    end
+
+    @[AlwaysInline]
+    def append(value : T) : Nil
+      grow(@length.to_i64 + 1_i64) if @length == @capacity
+      @ptr[@length] = value
+      @length += 1
+    end
+
+    @[AlwaysInline]
+    def <<(value : T) : self
+      append(value)
+      self
+    end
+
+    def append_slice(slice : Slice(T)) : Nil
+      count = slice.size
+      return if count == 0
+      needed = @length.to_i64 + count.to_i64
+      grow(needed) if needed > @capacity.to_i64
+      AlignedLibC.memcpy(
+        (@ptr + @length).as(Void*),
+        slice.to_unsafe.as(Void*),
+        (count.to_i64 * sizeof(T).to_i64).to_u64
+      )
+      @length = needed.to_i32
+    end
+
+    def ensure_capacity(additional : Int32) : Nil
+      return if additional <= 0
+      needed = @length.to_i64 + additional.to_i64
+      grow(needed) if needed > @capacity.to_i64
+    end
+
+    @[AlwaysInline]
+    def [](index : Int32) : T
+      if index < 0 || index >= @length
+        raise IndexOutOfBoundsError.new("TypedBufferBuilder index #{index} out of bounds for size #{@length}")
+      end
+      @ptr[index]
+    end
+
+    @[AlwaysInline]
+    def []=(index : Int32, value : T) : T
+      if index < 0 || index >= @length
+        raise IndexOutOfBoundsError.new("TypedBufferBuilder index #{index} out of bounds for size #{@length}")
+      end
+      @ptr[index] = value
+    end
+
+    @[AlwaysInline]
+    def as_slice : Slice(T)
+      Slice(T).new(data_ptr, @length)
+    end
+
+    def truncate(new_length : Int32) : Nil
+      if new_length < 0 || new_length > @length
+        raise ArgumentError.new("Invalid truncate length #{new_length} for size #{@length}")
+      end
+      @length = new_length
+    end
+
+    # Transfers ownership of the backing allocation into an `AlignedBuffer`.
+    def finish : AlignedBuffer
+      alloc = @allocation
+      blen = byte_length
+      @allocation = nil
+      @ptr = Pointer(T).null
+      @length = 0
+      @capacity = 0
+
+      if alloc
+        if blen == 0
+          alloc.release
+          AlignedBuffer.allocate(0_i64, pool: @pool)
+        else
+          AlignedBuffer.new(alloc, 0_i64, blen)
+        end
+      else
+        AlignedBuffer.allocate(0_i64, pool: @pool)
+      end
+    end
+
+    def release : Nil
+      if alloc = @allocation
+        @allocation = nil
+        @ptr = Pointer(T).null
+        @length = 0
+        @capacity = 0
+        alloc.release
+      end
+    end
+
+    @[NoInline]
+    private def grow(needed : Int64) : Nil
+      if needed > Int32::MAX
+        raise OverflowError.new("TypedBufferBuilder length #{needed} exceeds Int32::MAX")
+      end
+      elem_size = sizeof(T).to_i64
+      min_elems = Math.max(64_i64 // elem_size, 1_i64)
+      doubled = @capacity == 0 ? min_elems : @capacity.to_i64 * 2_i64
+      new_cap_elems = Math.max(doubled, needed)
+      new_cap_elems = Int32::MAX.to_i64 if new_cap_elems > Int32::MAX.to_i64
+
+      if new_cap_elems > Int64::MAX // elem_size
+        raise OverflowError.new("TypedBufferBuilder byte capacity overflow for #{new_cap_elems} elements of size #{elem_size}")
+      end
+      byte_req = new_cap_elems * elem_size
+      raw, actual_cap = @pool.allocate_raw(byte_req, zero: false)
+      if old = @allocation
+        if @length > 0
+          AlignedLibC.memcpy(raw.as(Void*), old.pointer.as(Void*), (@length.to_i64 * elem_size).to_u64)
+        end
+        old.release
+      end
+      @allocation = RawAllocation.new(raw, actual_cap, @pool)
+      @ptr = raw.as(Pointer(T))
+      @capacity = Math.min(actual_cap // elem_size, Int32::MAX.to_i64).to_i32
     end
   end
 
