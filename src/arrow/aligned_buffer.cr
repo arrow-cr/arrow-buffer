@@ -351,6 +351,8 @@ module Arrow
   # Eliminates untyped byte offset bookkeeping and `memcpy` overhead on hot append
   # paths via a direct typed `Pointer(T)` and single-branch `grow` check.
   class TypedBufferBuilder(T)
+    include Indexable::Mutable(T)
+
     getter pool : MemoryPool
 
     @allocation : RawAllocation? = nil
@@ -433,19 +435,31 @@ module Arrow
     end
 
     @[AlwaysInline]
-    def [](index : Int32) : T
-      if index < 0 || index >= @length
-        raise IndexOutOfBoundsError.new("TypedBufferBuilder index #{index} out of bounds for size #{@length}")
-      end
+    def unsafe_fetch(index : Int) : T
       @ptr[index]
     end
 
     @[AlwaysInline]
-    def []=(index : Int32, value : T) : T
-      if index < 0 || index >= @length
+    def unsafe_put(index : Int, value : T)
+      @ptr[index] = value
+    end
+
+    @[AlwaysInline]
+    def [](index : Int) : T
+      fetch(index) { raise IndexOutOfBoundsError.new("TypedBufferBuilder index #{index} out of bounds for size #{@length}") }
+    end
+
+    @[AlwaysInline]
+    def []=(index : Int, value : T) : T
+      idx = check_index_out_of_bounds(index) do
         raise IndexOutOfBoundsError.new("TypedBufferBuilder index #{index} out of bounds for size #{@length}")
       end
-      @ptr[index] = value
+      unsafe_put(idx, value)
+      value
+    end
+
+    def hash(hasher)
+      hasher.reference(self)
     end
 
     @[AlwaysInline]

@@ -453,7 +453,8 @@ describe "MemoryPool, AlignedBuffer & TypedBufferBuilder regressions" do
       tb[5].should eq(50_i64)
       tb[5] = 555_i64
       tb[5].should eq(555_i64)
-      expect_raises(Arrow::IndexOutOfBoundsError) { tb[-1] }
+      tb[-1].should eq(990_i64)
+      expect_raises(Arrow::IndexOutOfBoundsError) { tb[-101] }
       expect_raises(Arrow::IndexOutOfBoundsError) { tb[100] }
 
       extra = Slice[1000_i64, 2000_i64, 3000_i64]
@@ -467,6 +468,58 @@ describe "MemoryPool, AlignedBuffer & TypedBufferBuilder regressions" do
       buf = tb.finish
       buf.as_slice(Int64).to_a.should eq([0_i64, 10_i64, 20_i64, 30_i64, 40_i64, 555_i64, 60_i64, 70_i64, 80_i64, 90_i64])
       buf.release
+    end
+  end
+
+  it "supports Indexable::Mutable(T) ergonomics and safe reference hash on TypedBufferBuilder(T)" do
+    with_checked_pool do |pool|
+      tb = Arrow::TypedBufferBuilder(Int64).new(4, pool: pool)
+      [30_i64, 10_i64, 50_i64, 20_i64, 40_i64].each { |v| tb << v }
+
+      tb.should be_a(Indexable::Mutable(Int64))
+      tb.size.should eq(5)
+
+      seen = [] of Int64
+      tb.each { |v| seen << v }
+      seen.should eq([30_i64, 10_i64, 50_i64, 20_i64, 40_i64])
+
+      tb.map { |v| v * 2_i64 }.should eq([60_i64, 20_i64, 100_i64, 40_i64, 80_i64])
+
+      # Positive, negative, Int64, and safe []? indexing
+      tb[0].should eq(30_i64)
+      tb[-1].should eq(40_i64)
+      tb[-5].should eq(30_i64)
+      tb[2_i64].should eq(50_i64)
+      tb[-2_i64].should eq(20_i64)
+      tb[1]?.should eq(10_i64)
+      tb[-1]?.should eq(40_i64)
+      tb[5]?.should be_nil
+      tb[-6]?.should be_nil
+      expect_raises(Arrow::IndexOutOfBoundsError) { tb[5] }
+      expect_raises(Arrow::IndexOutOfBoundsError) { tb[-6] }
+      expect_raises(Arrow::IndexOutOfBoundsError) { tb[5_i64] }
+
+      # Negative and Int64 indexed mutation via []=
+      tb[-1] = 45_i64
+      tb[0_i64] = 35_i64
+      tb.to_a.should eq([35_i64, 10_i64, 50_i64, 20_i64, 45_i64])
+      expect_raises(Arrow::IndexOutOfBoundsError) { tb[5] = 0_i64 }
+      expect_raises(Arrow::IndexOutOfBoundsError) { tb[-6] = 0_i64 }
+
+      # In-place sort! and fill from Indexable::Mutable
+      tb.sort!
+      tb.to_a.should eq([10_i64, 20_i64, 35_i64, 45_i64, 50_i64])
+
+      tb.fill(7_i64, 1, 3)
+      tb.to_a.should eq([10_i64, 7_i64, 7_i64, 7_i64, 50_i64])
+
+      tb.fill(99_i64)
+      tb.to_a.should eq([99_i64, 99_i64, 99_i64, 99_i64, 99_i64])
+
+      # Reference-identity hash stays stable across mutation and after release
+      h_before = tb.hash
+      tb.release
+      tb.hash.should eq(h_before)
     end
   end
 end
