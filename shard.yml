@@ -1,0 +1,12 @@
+name: arrow-buffer
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Off-GC 64-byte aligned buffers, slab-cached MemoryPool, bit-packed ValidityBitmap,
+  and core Arrow error types for Crystal.
+
+crystal: '>= 1.22.0'
+license: MIT
