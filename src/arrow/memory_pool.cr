@@ -60,8 +60,43 @@ module Arrow
     @slab_hits = Atomic(Int64).new(0_i64)
     @slab_misses = Atomic(Int64).new(0_i64)
 
-    @slab_mutexes : Array(Sync::Mutex)
-    @slabs : Array(Array(Pointer(UInt8)))
+    # Lightweight per-bucket spinlock for nanosecond-scale slab push/pop.
+    # Yields to the Crystal scheduler if contended so ExecutionContext::Parallel
+    # never livelocks even when fiber count exceeds core count.
+    private class SlabLock
+      @state = Atomic(UInt8).new(0_u8)
+
+      @[AlwaysInline]
+      def lock : Nil
+        return if @state.swap(1_u8, :acquire) == 0_u8
+        lock_slow
+      end
+
+      @[NoInline]
+      private def lock_slow : Nil
+        spins = 0
+        loop do
+          while @state.get(:relaxed) != 0_u8
+            spins &+= 1
+            if spins > 64
+              Fiber.yield
+              spins = 0
+            else
+              Intrinsics.pause
+            end
+          end
+          return if @state.swap(1_u8, :acquire) == 0_u8
+        end
+      end
+
+      @[AlwaysInline]
+      def unlock : Nil
+        @state.set(0_u8, :release)
+      end
+    end
+
+    @slab_locks : Array(SlabLock)
+    @slabs : Array(Array(RawAllocation))
 
     # Process-wide default unbounded pool (convenience for callers that don't
     # pass an explicit session pool).
@@ -71,8 +106,8 @@ module Arrow
       @limit_bytes : Int64? = nil,
       @max_cache_bytes : Int64 = 64_i64 * 1024 * 1024,
     )
-      @slab_mutexes = Array(Sync::Mutex).new(SLAB_BUCKETS) { Sync::Mutex.new }
-      @slabs = Array(Array(Pointer(UInt8))).new(SLAB_BUCKETS) { [] of Pointer(UInt8) }
+      @slab_locks = Array(SlabLock).new(SLAB_BUCKETS) { SlabLock.new }
+      @slabs = Array(Array(RawAllocation)).new(SLAB_BUCKETS) { [] of RawAllocation }
     end
 
     def used_bytes : Int64
@@ -110,9 +145,118 @@ module Arrow
 
     # Releases previously reserved `bytes` from accounting.
     # Safe to call from GC finalizers (pure lock-free atomic).
+    @[AlwaysInline]
     def unreserve(bytes : Int64) : Nil
       return if bytes <= 0
-      @used_bytes.sub(bytes)
+      @used_bytes.sub(bytes, :relaxed)
+    end
+
+    # Allocates (or recycles from slab cache) a `RawAllocation` with capacity >= `min_bytes`.
+    # Recycling `RawAllocation` objects avoids per-buffer Boehm GC finalizer registration overhead.
+    protected def allocate_allocation(min_bytes : Int64, zero : Bool = false) : RawAllocation
+      raise ArgumentError.new("Cannot allocate negative size: #{min_bytes}") if min_bytes < 0
+      return RawAllocation.empty(self) if min_bytes == 0
+
+      capacity = aligned_capacity(min_bytes)
+      reserve_internal(capacity, trim_excess_cache: false)
+
+      alloc : RawAllocation? = nil
+      bucket = slab_bucket_for(capacity)
+
+      if bucket && @max_cache_bytes > 0
+        lock = @slab_locks.unsafe_fetch(bucket)
+        lock.lock
+        begin
+          list = @slabs.unsafe_fetch(bucket)
+          unless list.empty?
+            alloc = list.pop
+            @cached_bytes.sub(capacity, :relaxed)
+          end
+        ensure
+          lock.unlock
+        end
+      end
+
+      fresh_mmap = false
+      if a = alloc
+        a.reactivate(self)
+        @slab_hits.add(1_i64, :relaxed)
+        if zero && capacity > 0
+          AlignedLibC.memset(a.pointer.as(Void*), 0, capacity.to_u64)
+        end
+        @live_allocations.add(1_i64, :relaxed)
+        a
+      else
+        @slab_misses.add(1_i64, :relaxed)
+        if limit = @limit_bytes
+          used_now = @used_bytes.get
+          if used_now + @cached_bytes.get > limit
+            trim_cache_to(limit - used_now)
+          end
+        end
+
+        raw, fresh_mmap = os_alloc(capacity)
+        if raw.null? && @cached_bytes.get > 0
+          trim_cache
+          raw, fresh_mmap = os_alloc(capacity)
+        end
+        if raw.null?
+          unreserve(capacity)
+          raise MemoryLimitError.new(
+            capacity, used_bytes, @limit_bytes || Int64::MAX,
+            "off-GC allocation failed for #{capacity} bytes"
+          )
+        end
+        ptr = raw.as(Pointer(UInt8))
+        if zero && capacity > 0 && !fresh_mmap
+          AlignedLibC.memset(ptr.as(Void*), 0, capacity.to_u64)
+        end
+        @live_allocations.add(1_i64, :relaxed)
+        RawAllocation.new(ptr, capacity, self)
+      end
+    end
+
+    # Recycles a live `RawAllocation` (whose refcount just hit 0) into the slab cache
+    # without registering a new Boehm GC finalizer, or frees it back to the OS.
+    protected def recycle_or_free_allocation(alloc : RawAllocation) : Nil
+      capacity = alloc.capacity
+      ptr = alloc.pointer
+      return if ptr.null? || capacity <= 0 || ptr == EMPTY_BUFFER_PTR
+
+      @live_allocations.sub(1_i64, :relaxed)
+      unreserve(capacity)
+
+      bucket = slab_bucket_for(capacity)
+      if bucket && @max_cache_bytes > 0 && capacity <= @max_cache_bytes
+        reserved_cache = false
+        loop do
+          cur_cached = @cached_bytes.get(:relaxed)
+          next_cached = cur_cached + capacity
+          break if next_cached > @max_cache_bytes
+          if limit = @limit_bytes
+            break if (@used_bytes.get + next_cached) > limit
+          end
+          _, swapped = @cached_bytes.compare_and_set(cur_cached, next_cached, :relaxed, :relaxed)
+          if swapped
+            reserved_cache = true
+            break
+          end
+        end
+        if reserved_cache
+          alloc.deactivate_into_slab
+          lock = @slab_locks.unsafe_fetch(bucket)
+          lock.lock
+          begin
+            @slabs.unsafe_fetch(bucket) << alloc
+          ensure
+            lock.unlock
+          end
+          return
+        end
+      end
+
+      freed_ptr = alloc.detach_pointer
+      os_free(freed_ptr, capacity) unless freed_ptr.null?
     end
 
     # Allocates a 64-byte aligned off-GC buffer with capacity >= `min_bytes`.
@@ -128,12 +272,17 @@ module Arrow
       bucket = slab_bucket_for(capacity)
 
       if bucket && @max_cache_bytes > 0
-        @slab_mutexes[bucket].synchronize do
-          list = @slabs[bucket]
+        lock = @slab_locks.unsafe_fetch(bucket)
+        lock.lock
+        begin
+          list = @slabs.unsafe_fetch(bucket)
           unless list.empty?
-            ptr = list.pop
-            @cached_bytes.sub(capacity)
+            alloc = list.pop
+            ptr = alloc.detach_pointer
+            @cached_bytes.sub(capacity, :relaxed)
           end
+        ensure
+          lock.unlock
         end
       end
 
@@ -187,21 +336,26 @@ module Arrow
       if bucket && @max_cache_bytes > 0 && capacity <= @max_cache_bytes
         reserved_cache = false
         loop do
-          cur_cached = @cached_bytes.get
+          cur_cached = @cached_bytes.get(:relaxed)
           next_cached = cur_cached + capacity
           break if next_cached > @max_cache_bytes
           if limit = @limit_bytes
             break if (@used_bytes.get + next_cached) > limit
           end
-          _, swapped = @cached_bytes.compare_and_set(cur_cached, next_cached)
+          _, swapped = @cached_bytes.compare_and_set(cur_cached, next_cached, :relaxed, :relaxed)
           if swapped
             reserved_cache = true
             break
           end
         end
         if reserved_cache
-          @slab_mutexes[bucket].synchronize do
-            @slabs[bucket] << ptr
+          cached_alloc = RawAllocation.new_cached(ptr, capacity)
+          lock = @slab_locks.unsafe_fetch(bucket)
+          lock.lock
+          begin
+            @slabs.unsafe_fetch(bucket) << cached_alloc
+          ensure
+            lock.unlock
           end
           return
         end
@@ -225,14 +379,19 @@ module Arrow
       freed = 0_i64
       SLAB_BUCKETS.times do |idx|
         cap = 1_i64 << (MIN_SLAB_SHIFT + idx)
-        @slab_mutexes[idx].synchronize do
+        lock = @slab_locks.unsafe_fetch(idx)
+        lock.lock
+        begin
           list = @slabs[idx]
           until list.empty?
-            ptr = list.pop
-            os_free(ptr, cap)
-            @cached_bytes.sub(cap)
+            alloc = list.pop
+            ptr = alloc.detach_pointer
+            os_free(ptr, cap) unless ptr.null?
+            @cached_bytes.sub(cap, :relaxed)
             freed += cap
           end
+        ensure
+          lock.unlock
         end
       end
       {% if flag?(:darwin) %}
@@ -250,14 +409,19 @@ module Arrow
       (SLAB_BUCKETS - 1).downto(0) do |idx|
         break if @cached_bytes.get <= target
         cap = 1_i64 << (MIN_SLAB_SHIFT + idx)
-        @slab_mutexes[idx].synchronize do
+        lock = @slab_locks.unsafe_fetch(idx)
+        lock.lock
+        begin
           list = @slabs[idx]
           until list.empty? || @cached_bytes.get <= target
-            ptr = list.pop
-            os_free(ptr, cap)
-            @cached_bytes.sub(cap)
+            alloc = list.pop
+            ptr = alloc.detach_pointer
+            os_free(ptr, cap) unless ptr.null?
+            @cached_bytes.sub(cap, :relaxed)
             freed += cap
           end
+        ensure
+          lock.unlock
         end
       end
       {% if flag?(:darwin) %}
@@ -290,7 +454,7 @@ module Arrow
     end
 
     @[AlwaysInline]
-    private def os_free(ptr : Pointer(UInt8), capacity : Int64) : Nil
+    protected def self.os_free_raw(ptr : Pointer(UInt8), capacity : Int64) : Nil
       {% if flag?(:unix) %}
         if capacity >= MMAP_THRESHOLD
           LibC.munmap(ptr.as(Void*), capacity.to_u64)
@@ -298,6 +462,11 @@ module Arrow
         end
       {% end %}
       AlignedLibC.free(ptr.as(Void*))
+    end
+
+    @[AlwaysInline]
+    private def os_free(ptr : Pointer(UInt8), capacity : Int64) : Nil
+      MemoryPool.os_free_raw(ptr, capacity)
     end
 
     private def reserve_internal(bytes : Int64, trim_excess_cache : Bool) : Nil
@@ -326,17 +495,8 @@ module Arrow
           end
         end
       else
-        next_val = @used_bytes.add(bytes) + bytes
+        next_val = @used_bytes.add(bytes, :relaxed) + bytes
         update_peak(next_val)
-      end
-    end
-
-    def finalize
-      @slabs.each_with_index do |list, idx|
-        cap = 1_i64 << (MIN_SLAB_SHIFT + idx)
-        until list.empty?
-          os_free(list.pop, cap)
-        end
       end
     end
 

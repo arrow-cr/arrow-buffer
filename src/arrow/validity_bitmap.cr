@@ -200,7 +200,7 @@ module Arrow
       raise ArgumentError.new("Bitmap length mismatch: #{@length} vs #{other.length}") unless @length == other.length
 
       words = ValidityBitmap.words_for_bits(@length)
-      out_buf = AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: pool, zero: true)
+      out_buf = AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: pool, zero: false)
       out_words = out_buf.as_ptr(UInt64)
 
       if words > 0
@@ -215,8 +215,10 @@ module Arrow
            (a_ptr.address & 7_u64) == 0_u64 && (b_ptr.address & 7_u64) == 0_u64
           a_words = @buffer.as_ptr(UInt64)
           b_words = other.buffer.as_ptr(UInt64)
-          full_words.times do |w|
+          w = 0
+          while w < full_words
             out_words[w] = a_words[w] & b_words[w]
+            w &+= 1
           end
           if full_words < words
             bit_pos = full_words.to_i64 << 6
@@ -226,10 +228,12 @@ module Arrow
         else
           a_off = @bit_offset.to_i64
           b_off = other.bit_offset.to_i64
-          words.times do |w|
+          w = 0
+          while w < words
             bit_off = w.to_i64 << 6
             out_words[w] = ValidityBitmap.read_word_at(a_ptr, a_len, a_off + bit_off) &
                            ValidityBitmap.read_word_at(b_ptr, b_len, b_off + bit_off)
+            w &+= 1
           end
         end
         mask_trailing_bits(out_words, @length)
@@ -243,7 +247,7 @@ module Arrow
       raise ArgumentError.new("Bitmap length mismatch: #{@length} vs #{other.length}") unless @length == other.length
 
       words = ValidityBitmap.words_for_bits(@length)
-      out_buf = AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: pool, zero: true)
+      out_buf = AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: pool, zero: false)
       out_words = out_buf.as_ptr(UInt64)
 
       if words > 0
@@ -258,8 +262,10 @@ module Arrow
            (a_ptr.address & 7_u64) == 0_u64 && (b_ptr.address & 7_u64) == 0_u64
           a_words = @buffer.as_ptr(UInt64)
           b_words = other.buffer.as_ptr(UInt64)
-          full_words.times do |w|
+          w = 0
+          while w < full_words
             out_words[w] = a_words[w] | b_words[w]
+            w &+= 1
           end
           if full_words < words
             bit_pos = full_words.to_i64 << 6
@@ -269,10 +275,12 @@ module Arrow
         else
           a_off = @bit_offset.to_i64
           b_off = other.bit_offset.to_i64
-          words.times do |w|
+          w = 0
+          while w < words
             bit_off = w.to_i64 << 6
             out_words[w] = ValidityBitmap.read_word_at(a_ptr, a_len, a_off + bit_off) |
                            ValidityBitmap.read_word_at(b_ptr, b_len, b_off + bit_off)
+            w &+= 1
           end
         end
         mask_trailing_bits(out_words, @length)
@@ -284,7 +292,7 @@ module Arrow
     # Word-wise bitwise NOT of this bitmap (word-accelerated for any bit_offset).
     def bitwise_not(pool : MemoryPool = MemoryPool.default) : ValidityBitmap
       words = ValidityBitmap.words_for_bits(@length)
-      out_buf = AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: pool, zero: true)
+      out_buf = AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: pool, zero: false)
       out_words = out_buf.as_ptr(UInt64)
 
       if words > 0
@@ -294,8 +302,10 @@ module Arrow
 
         if @bit_offset == 0 && a_len >= full_words.to_i64 * 8_i64 && (a_ptr.address & 7_u64) == 0_u64
           a_words = @buffer.as_ptr(UInt64)
-          full_words.times do |w|
+          w = 0
+          while w < full_words
             out_words[w] = ~a_words[w]
+            w &+= 1
           end
           if full_words < words
             bit_pos = full_words.to_i64 << 6
@@ -303,9 +313,11 @@ module Arrow
           end
         else
           a_off = @bit_offset.to_i64
-          words.times do |w|
+          w = 0
+          while w < words
             bit_off = w.to_i64 << 6
             out_words[w] = ~ValidityBitmap.read_word_at(a_ptr, a_len, a_off + bit_off)
+            w &+= 1
           end
         end
         mask_trailing_bits(out_words, @length)
@@ -347,9 +359,11 @@ module Arrow
         word_ptr = (ptr + base_byte).as(Pointer(UInt64))
         full_words = length >> 6
         rem = length & 63
-        total = 0
-        full_words.times do |w|
-          total += word_ptr[w].popcount.to_i32
+        total = 0_u64
+        w = 0
+        while w < full_words
+          total &+= word_ptr[w].popcount
+          w &+= 1
         end
         if rem > 0
           mask = (1_u64 << rem) - 1_u64
@@ -358,18 +372,18 @@ module Arrow
                       else
                         ValidityBitmap.read_word_at(ptr, byte_len, bit_offset.to_i64 + (full_words.to_i64 << 6))
                       end
-          total += (tail_word & mask).popcount.to_i32
+          total &+= (tail_word & mask).popcount
         end
-        total
+        total.to_i32
       else
         # Unaligned start: handle leading bits, then aligned UInt64 words, then trailing bits
-        total = 0
+        total = 0_u64
         pos = bit_offset.to_i64
         end_pos = bit_offset.to_i64 + length.to_i64
 
         while pos < end_pos && (pos & 63_i64) != 0_i64
-          total += 1 if ((ptr[pos >> 3] >> (pos & 7_i64)) & 1_u8) != 0_u8
-          pos += 1_i64
+          total &+= 1_u64 if ((ptr[pos >> 3] >> (pos & 7_i64)) & 1_u8) != 0_u8
+          pos &+= 1_i64
         end
 
         remaining = end_pos - pos
@@ -377,22 +391,26 @@ module Arrow
           full_words = (remaining >> 6).to_i32
           if ((ptr + (pos >> 3)).address & 7_u64) == 0_u64
             word_ptr = (ptr + (pos >> 3)).as(Pointer(UInt64))
-            full_words.times do |w|
-              total += word_ptr[w].popcount.to_i32
+            w = 0
+            while w < full_words
+              total &+= word_ptr[w].popcount
+              w &+= 1
             end
           else
-            full_words.times do |w|
-              total += ValidityBitmap.read_word_at(ptr, byte_len, pos + (w.to_i64 << 6)).popcount.to_i32
+            w = 0
+            while w < full_words
+              total &+= ValidityBitmap.read_word_at(ptr, byte_len, pos + (w.to_i64 << 6)).popcount
+              w &+= 1
             end
           end
-          pos += full_words.to_i64 << 6
+          pos &+= full_words.to_i64 << 6
         end
 
         while pos < end_pos
-          total += 1 if ((ptr[pos >> 3] >> (pos & 7_i64)) & 1_u8) != 0_u8
-          pos += 1_i64
+          total &+= 1_u64 if ((ptr[pos >> 3] >> (pos & 7_i64)) & 1_u8) != 0_u8
+          pos &+= 1_i64
         end
-        total
+        total.to_i32
       end
     end
   end
@@ -405,7 +423,8 @@ module Arrow
     getter null_count : Int32 = 0
     getter pool : MemoryPool
 
-    @buffer : AlignedBuffer?
+    @buffer : AlignedBuffer? = nil
+    @ptr : Pointer(UInt8) = Pointer(UInt8).null
     @capacity_bits : Int64 = 0_i64
 
     def initialize(initial_capacity : Int32 = 0, @pool : MemoryPool = MemoryPool.default)
@@ -415,24 +434,27 @@ module Arrow
 
     @[AlwaysInline]
     def append(valid : Bool) : Nil
+      len = @length
       if valid
-        if buf = @buffer
-          ensure_capacity(@length.to_i64 + 1_i64)
-          buf = @buffer.not_nil!
-          buf.data_ptr[@length >> 3] |= (1_u8 << (@length & 7))
+        unless @ptr.null?
+          grow_bits(len.to_i64 + 1_i64) if len.to_i64 >= @capacity_bits
+          @ptr[len >> 3] |= (1_u8 << (len & 7))
         end
-        @length += 1
+        @length = len &+ 1
       else
-        materialize_bitmap_if_needed(@length.to_i64 + 1_i64)
-        ensure_capacity(@length.to_i64 + 1_i64)
+        if @ptr.null?
+          materialize_bitmap_if_needed(len.to_i64 + 1_i64)
+        elsif len.to_i64 >= @capacity_bits
+          grow_bits(len.to_i64 + 1_i64)
+        end
         # Bit is already 0 from zero-initialization
-        @length += 1
-        @null_count += 1
+        @length = len &+ 1
+        @null_count &+= 1
       end
     end
 
     # Appends `count` consecutive valid (`1`) bits.
-    # O(1) zero-allocation when no nulls have been appended; `memset(0xFF)` otherwise.
+    # O(1) zero-allocation when no nulls have been appended; inline word fill / `memset(0xFF)` otherwise.
     def append_valid_run(count : Int32) : Nil
       raise ArgumentError.new("Negative count: #{count}") if count < 0
       return if count == 0
@@ -440,9 +462,9 @@ module Arrow
       new_len = @length.to_i64 + count.to_i64
       raise OverflowError.new("ValidityBitmapBuilder length #{new_len} exceeds Int32::MAX") if new_len > Int32::MAX
 
-      if @buffer
-        ensure_capacity(new_len)
-        set_bits_range(@buffer.not_nil!.data_ptr, @length, count)
+      unless @ptr.null?
+        grow_bits(new_len) if new_len > @capacity_bits
+        set_bits_range(@ptr, @length, count)
       end
       @length = new_len.to_i32
     end
@@ -455,8 +477,11 @@ module Arrow
       new_len = @length.to_i64 + count.to_i64
       raise OverflowError.new("ValidityBitmapBuilder length #{new_len} exceeds Int32::MAX") if new_len > Int32::MAX
 
-      materialize_bitmap_if_needed(new_len)
-      ensure_capacity(new_len)
+      if @ptr.null?
+        materialize_bitmap_if_needed(new_len)
+      elsif new_len > @capacity_bits
+        grow_bits(new_len)
+      end
       # Newly allocated bytes are already zero-initialized.
       @length = new_len.to_i32
       @null_count += count
@@ -537,6 +562,7 @@ module Arrow
       len = @length
       nc = @null_count
       @buffer = nil
+      @ptr = Pointer(UInt8).null
       @length = 0
       @null_count = 0
       @capacity_bits = 0_i64
@@ -559,11 +585,13 @@ module Arrow
         @buffer = nil
         buf.release
       end
+      @ptr = Pointer(UInt8).null
       @length = 0
       @null_count = 0
       @capacity_bits = 0_i64
     end
 
+    @[AlwaysInline]
     private def set_bits_range(ptr : Pointer(UInt8), start_bit : Int32, count : Int32) : Nil
       return if count <= 0
       start_i = start_bit.to_i64
@@ -587,8 +615,32 @@ module Arrow
       trail_bits = (end_i & 7_i64).to_i32
       mid_end = trail_bits == 0 ? last_byte + 1_i64 : last_byte
 
-      if mid_end > mid_start
-        AlignedLibC.memset((ptr + mid_start).as(Void*), 0xFF, (mid_end - mid_start).to_u64)
+      mid_len = mid_end - mid_start
+      if mid_len > 0
+        if mid_len <= 64
+          p = ptr + mid_start
+          all_ones = 0xFFFF_FFFF_FFFF_FFFF_u64
+          if mid_len >= 8
+            end_p = p + mid_len
+            while p <= end_p - 8
+              Intrinsics.memcpy(p.as(Void*), pointerof(all_ones).as(Void*), 8_u64, false)
+              p += 8
+            end
+            Intrinsics.memcpy((end_p - 8).as(Void*), pointerof(all_ones).as(Void*), 8_u64, false)
+          elsif mid_len >= 4
+            ones32 = 0xFFFF_FFFF_u32
+            Intrinsics.memcpy(p.as(Void*), pointerof(ones32).as(Void*), 4_u64, false)
+            Intrinsics.memcpy((p + mid_len - 4).as(Void*), pointerof(ones32).as(Void*), 4_u64, false)
+          else
+            i = 0_i64
+            while i < mid_len
+              p[i] = 0xFF_u8
+              i &+= 1
+            end
+          end
+        else
+          AlignedLibC.memset((ptr + mid_start).as(Void*), 0xFF, mid_len.to_u64)
+        end
       end
 
       if trail_bits != 0
@@ -596,40 +648,48 @@ module Arrow
       end
     end
 
+    @[NoInline]
     private def materialize_bitmap_if_needed(target_bits : Int64) : Nil
-      return if @buffer
+      return unless @ptr.null?
 
       cap_bits = Math.max(Math.max(@capacity_bits, target_bits), 64_i64)
       words = (cap_bits + 63_i64) >> 6
       byte_len = words * 8_i64
       buf = AlignedBuffer.allocate(byte_len, pool: @pool, zero: true)
+      p = buf.data_ptr
       # Mark all previously appended bits (0...@length) as valid (1)
       if @length > 0
         full_bytes = @length >> 3
-        AlignedLibC.memset(buf.data_ptr.as(Void*), 0xFF, full_bytes.to_u64) if full_bytes > 0
+        AlignedLibC.memset(p.as(Void*), 0xFF, full_bytes.to_u64) if full_bytes > 0
         rem = @length & 7
-        buf.data_ptr[full_bytes] = ((1_u8 << rem) - 1_u8) if rem > 0
+        p[full_bytes] = ((1_u8 << rem) - 1_u8) if rem > 0
       end
       @buffer = buf
+      @ptr = p
       @capacity_bits = byte_len * 8_i64
     end
 
-    private def ensure_capacity(needed_bits : Int64) : Nil
-      return if needed_bits <= @capacity_bits
-
+    @[NoInline]
+    private def grow_bits(needed_bits : Int64) : Nil
       new_bits = Math.max(Math.max(@capacity_bits * 2_i64, needed_bits), 64_i64)
       new_words = (new_bits + 63_i64) >> 6
       new_bytes = new_words * 8_i64
       new_buf = AlignedBuffer.allocate(new_bytes, pool: @pool, zero: true)
+      new_ptr = new_buf.data_ptr
       if old = @buffer
         old_bytes = (@length.to_i64 + 7_i64) >> 3
         if old_bytes > 0
-          AlignedLibC.memcpy(new_buf.data_ptr.as(Void*), old.data_ptr.as(Void*), old_bytes.to_u64)
+          AlignedLibC.memcpy(new_ptr.as(Void*), old.data_ptr.as(Void*), old_bytes.to_u64)
         end
         old.release
       end
       @buffer = new_buf
+      @ptr = new_ptr
       @capacity_bits = new_bytes * 8_i64
+    end
+
+    private def ensure_capacity(needed_bits : Int64) : Nil
+      grow_bits(needed_bits) if needed_bits > @capacity_bits
     end
   end
 end

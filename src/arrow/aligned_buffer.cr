@@ -11,16 +11,44 @@ module Arrow
   class RawAllocation
     getter pointer : Pointer(UInt8)
     getter capacity : Int64
-    getter pool : MemoryPool
 
+    @pool : MemoryPool?
     @refcount : Atomic(Int32)
 
     def self.empty(pool : MemoryPool = MemoryPool.default) : RawAllocation
       new(EMPTY_BUFFER_PTR, 0_i64, pool)
     end
 
-    def initialize(@pointer : Pointer(UInt8), @capacity : Int64, @pool : MemoryPool)
-      @refcount = Atomic(Int32).new(1)
+    protected def self.new_cached(pointer : Pointer(UInt8), capacity : Int64) : RawAllocation
+      new(pointer, capacity, nil, initial_refcount: 0)
+    end
+
+    def initialize(@pointer : Pointer(UInt8), @capacity : Int64, @pool : MemoryPool?, initial_refcount : Int32 = 1)
+      @refcount = Atomic(Int32).new(initial_refcount)
+    end
+
+    @[AlwaysInline]
+    def pool : MemoryPool
+      @pool || MemoryPool.default
+    end
+
+    @[AlwaysInline]
+    protected def reactivate(pool : MemoryPool) : Nil
+      @pool = pool
+      @refcount.set(1, :relaxed)
+    end
+
+    @[AlwaysInline]
+    protected def deactivate_into_slab : Nil
+      @pool = nil
+    end
+
+    @[AlwaysInline]
+    protected def detach_pointer : Pointer(UInt8)
+      ptr = @pointer
+      @pointer = Pointer(UInt8).null
+      @pool = nil
+      ptr
     end
 
     @[AlwaysInline]
@@ -30,29 +58,38 @@ module Arrow
 
     @[AlwaysInline]
     def retain : Nil
+      return if @capacity == 0
       prev = @refcount.add(1, :relaxed)
       raise Error.new("Attempted to retain a freed RawAllocation") if prev <= 0
     end
 
     @[AlwaysInline]
     def release : Nil
+      return if @capacity == 0
       prev = @refcount.sub(1, :acquire_release)
       if prev == 1
-        ptr = @pointer
-        @pointer = Pointer(UInt8).null
-        @pool.deallocate_raw(ptr, @capacity) unless ptr.null? || @capacity <= 0
+        if (p = @pool) && !@pointer.null? && @capacity > 0
+          p.recycle_or_free_allocation(self)
+        end
       elsif prev <= 0
         raise Error.new("Double release detected on RawAllocation")
       end
     end
 
     # Finalizer-safe release path: avoids taking the slab mutex.
+    # Handles both leaked live allocations (refcount > 0) and slab-cached
+    # allocations whose owning `MemoryPool` was garbage collected (refcount == 0).
     @[AlwaysInline]
     def release_from_finalizer : Nil
+      return if @capacity == 0
       ptr = @pointer
       return if ptr.null?
       @pointer = Pointer(UInt8).null
-      @pool.deallocate_raw_from_finalizer(ptr, @capacity) if @capacity > 0
+      if @refcount.get(:relaxed) > 0 && (p = @pool)
+        p.deallocate_raw_from_finalizer(ptr, @capacity)
+      else
+        MemoryPool.os_free_raw(ptr, @capacity)
+      end
     end
 
     def finalize
@@ -80,11 +117,10 @@ module Arrow
     ) : AlignedBuffer
       len = byte_length.to_i64
       raise ArgumentError.new("Negative buffer length: #{len}") if len < 0
-      return new(RawAllocation.empty(pool), 0_i64, 0_i64) if len == 0
+      return new(unchecked_allocation: RawAllocation.empty(pool), byte_offset: 0_i64, byte_length: 0_i64) if len == 0
 
-      ptr, cap = pool.allocate_raw(len, zero: zero)
-      alloc = RawAllocation.new(ptr, cap, pool)
-      new(alloc, 0_i64, len)
+      alloc = pool.allocate_allocation(len, zero: zero)
+      new(unchecked_allocation: alloc, byte_offset: 0_i64, byte_length: len)
     end
 
     def self.from_bytes(bytes : Bytes, pool : MemoryPool = MemoryPool.default) : AlignedBuffer
@@ -108,6 +144,9 @@ module Arrow
       end
     end
 
+    protected def initialize(*, unchecked_allocation @allocation : RawAllocation, @byte_offset : Int64, @byte_length : Int64)
+    end
+
     def size : Int32
       if @byte_length > Int32::MAX
         raise OverflowError.new("AlignedBuffer byte_length #{@byte_length} exceeds Int32::MAX")
@@ -115,8 +154,9 @@ module Arrow
       @byte_length.to_i32
     end
 
+    @[AlwaysInline]
     def released? : Bool
-      @released.get(:acquire)
+      @released.get(:relaxed)
     end
 
     def pool : MemoryPool
@@ -188,7 +228,7 @@ module Arrow
 
     # Zero-copy sub-view sharing the same `RawAllocation`.
     def slice(offset : Int, length : Int) : AlignedBuffer
-      raise Error.new("Cannot slice a released AlignedBuffer") if @released.get(:acquire)
+      raise Error.new("Cannot slice a released AlignedBuffer") if @released.get(:relaxed)
       off = offset.to_i64
       len = length.to_i64
       if off < 0 || len < 0 || off > @byte_length || len > @byte_length - off
@@ -198,20 +238,21 @@ module Arrow
       end
 
       @allocation.retain
-      AlignedBuffer.new(@allocation, @byte_offset + off, len)
+      AlignedBuffer.new(unchecked_allocation: @allocation, byte_offset: @byte_offset + off, byte_length: len)
     end
 
     # Returns a new `AlignedBuffer` handle referencing the exact same range.
     def retain : AlignedBuffer
-      raise Error.new("Cannot retain a released AlignedBuffer") if @released.get(:acquire)
+      raise Error.new("Cannot retain a released AlignedBuffer") if @released.get(:relaxed)
       @allocation.retain
-      AlignedBuffer.new(@allocation, @byte_offset, @byte_length)
+      AlignedBuffer.new(unchecked_allocation: @allocation, byte_offset: @byte_offset, byte_length: @byte_length)
     end
 
     # Explicitly releases this handle, immediately recycling the underlying
     # memory into the `MemoryPool` when the last handle drops.
+    @[AlwaysInline]
     def release : Nil
-      return if @released.swap(true, :acquire_release)
+      return if @released.swap(true, :relaxed)
       @allocation.release
     end
   end
@@ -230,9 +271,9 @@ module Arrow
       cap_req = initial_capacity.to_i64
       raise ArgumentError.new("Negative BufferBuilder initial_capacity: #{cap_req}") if cap_req < 0
       if cap_req > 0
-        ptr, cap = @pool.allocate_raw(cap_req, zero: false)
-        @allocation = RawAllocation.new(ptr, cap, @pool)
-        @capacity = cap
+        alloc = @pool.allocate_allocation(cap_req, zero: false)
+        @allocation = alloc
+        @capacity = alloc.capacity
       end
     end
 
@@ -271,15 +312,15 @@ module Arrow
                 end
       new_cap = needed if new_cap < needed
 
-      ptr, actual_cap = @pool.allocate_raw(new_cap, zero: false)
+      alloc = @pool.allocate_allocation(new_cap, zero: false)
       if old = @allocation
         if @byte_length > 0
-          AlignedLibC.memcpy(ptr.as(Void*), old.pointer.as(Void*), @byte_length.to_u64)
+          AlignedLibC.memcpy(alloc.pointer.as(Void*), old.pointer.as(Void*), @byte_length.to_u64)
         end
         old.release
       end
-      @allocation = RawAllocation.new(ptr, actual_cap, @pool)
-      @capacity = actual_cap
+      @allocation = alloc
+      @capacity = alloc.capacity
     end
 
     @[AlwaysInline]
@@ -329,7 +370,7 @@ module Arrow
           alloc.release
           AlignedBuffer.allocate(0_i64, pool: @pool)
         else
-          AlignedBuffer.new(alloc, 0_i64, len)
+          AlignedBuffer.new(unchecked_allocation: alloc, byte_offset: 0_i64, byte_length: len)
         end
       else
         AlignedBuffer.allocate(0_i64, pool: @pool)
@@ -365,10 +406,10 @@ module Arrow
       if initial_capacity > 0
         elem_size = sizeof(T).to_i64
         byte_req = initial_capacity.to_i64 * elem_size
-        raw, actual_cap = @pool.allocate_raw(byte_req, zero: false)
-        @allocation = RawAllocation.new(raw, actual_cap, @pool)
-        @ptr = raw.as(Pointer(T))
-        @capacity = Math.min(actual_cap // elem_size, Int32::MAX.to_i64).to_i32
+        alloc = @pool.allocate_allocation(byte_req, zero: false)
+        @allocation = alloc
+        @ptr = alloc.pointer.as(Pointer(T))
+        @capacity = Math.min(alloc.capacity // elem_size, Int32::MAX.to_i64).to_i32
       end
     end
 
@@ -404,9 +445,10 @@ module Arrow
 
     @[AlwaysInline]
     def append(value : T) : Nil
-      grow(@length.to_i64 + 1_i64) if @length == @capacity
-      @ptr[@length] = value
-      @length += 1
+      len = @length
+      grow(len.to_i64 + 1_i64) if len == @capacity
+      @ptr[len] = value
+      @length = len &+ 1
     end
 
     @[AlwaysInline]
@@ -488,7 +530,7 @@ module Arrow
           alloc.release
           AlignedBuffer.allocate(0_i64, pool: @pool)
         else
-          AlignedBuffer.new(alloc, 0_i64, blen)
+          AlignedBuffer.new(unchecked_allocation: alloc, byte_offset: 0_i64, byte_length: blen)
         end
       else
         AlignedBuffer.allocate(0_i64, pool: @pool)
@@ -520,16 +562,17 @@ module Arrow
         raise OverflowError.new("TypedBufferBuilder byte capacity overflow for #{new_cap_elems} elements of size #{elem_size}")
       end
       byte_req = new_cap_elems * elem_size
-      raw, actual_cap = @pool.allocate_raw(byte_req, zero: false)
+      alloc = @pool.allocate_allocation(byte_req, zero: false)
+      raw = alloc.pointer
       if old = @allocation
         if @length > 0
           AlignedLibC.memcpy(raw.as(Void*), old.pointer.as(Void*), (@length.to_i64 * elem_size).to_u64)
         end
         old.release
       end
-      @allocation = RawAllocation.new(raw, actual_cap, @pool)
+      @allocation = alloc
       @ptr = raw.as(Pointer(T))
-      @capacity = Math.min(actual_cap // elem_size, Int32::MAX.to_i64).to_i32
+      @capacity = Math.min(alloc.capacity // elem_size, Int32::MAX.to_i64).to_i32
     end
   end
 
