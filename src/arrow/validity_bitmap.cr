@@ -343,6 +343,371 @@ module Arrow
       end
     end
 
+    # Scatters `non_null_count` dense values at `ptr[0, non_null_count]` backwards
+    # in-place into `ptr[0, length]` according to set bits in `self`, filling null
+    # slots with `zero_val`.
+    def scatter_dense_in_place(
+      ptr : Pointer(T),
+      length : Int32,
+      non_null_count : Int32,
+      zero_val : T = T.zero,
+    ) : Nil forall T
+      if length < 0 || length > @length
+        raise IndexOutOfBoundsError.new(
+          "scatter_dense_in_place length #{length} out of bounds for ValidityBitmap length #{@length}"
+        )
+      end
+      if non_null_count < 0 || non_null_count > length
+        raise ArgumentError.new(
+          "scatter_dense_in_place non_null_count #{non_null_count} out of range 0..#{length}"
+        )
+      end
+      return if length == 0
+
+      if non_null_count == 0
+        fill_range(ptr, 0, length, zero_val)
+        return
+      end
+      return if non_null_count == length
+
+      full_words = length >> 6
+      rem = length & 63
+      v_ptr = @buffer.data_ptr
+      v_byte_len = @buffer.byte_length
+      bit_off = @bit_offset.to_i64
+      src = non_null_count
+
+      if rem > 0
+        base = full_words << 6
+        word = ValidityBitmap.read_word_at(v_ptr, v_byte_len, bit_off + base.to_i64)
+        mask = (1_u64 << rem) - 1_u64
+        word &= mask
+        if word == 0_u64
+          fill_range(ptr, base, rem, zero_val)
+        elsif word == mask
+          src &-= rem
+          if base != src
+            Intrinsics.memmove((ptr + base).as(Void*), (ptr + src).as(Void*), (rem.to_i64 * sizeof(T).to_i64).to_u64, false)
+          end
+        else
+          b = rem - 1
+          while b >= 0
+            if ((word >> b) & 1_u64) != 0_u64
+              src &-= 1
+              ptr[base + b] = ptr[src]
+            else
+              ptr[base + b] = zero_val
+            end
+            b &-= 1
+          end
+        end
+      end
+
+      return if full_words == 0
+
+      if @bit_offset == 0 && v_byte_len >= full_words.to_i64 * 8_i64 && (v_ptr.address & 7_u64) == 0_u64
+        v_words = @buffer.as_ptr(UInt64)
+        w = full_words - 1
+        while w >= 0
+          base = w << 6
+          word = v_words[w]
+          if word == UInt64::MAX
+            src &-= 64
+            if base != src
+              Intrinsics.memmove((ptr + base).as(Void*), (ptr + src).as(Void*), (64_i64 * sizeof(T).to_i64).to_u64, false)
+            end
+          elsif word == 0_u64
+            fill_range(ptr, base, 64, zero_val)
+          else
+            b = 63
+            while b >= 0
+              if ((word >> b) & 1_u64) != 0_u64
+                src &-= 1
+                ptr[base + b] = ptr[src]
+              else
+                ptr[base + b] = zero_val
+              end
+              b &-= 1
+            end
+          end
+          w &-= 1
+        end
+      else
+        w = full_words - 1
+        while w >= 0
+          base = w << 6
+          word = ValidityBitmap.read_word_at(v_ptr, v_byte_len, bit_off + base.to_i64)
+          if word == UInt64::MAX
+            src &-= 64
+            if base != src
+              Intrinsics.memmove((ptr + base).as(Void*), (ptr + src).as(Void*), (64_i64 * sizeof(T).to_i64).to_u64, false)
+            end
+          elsif word == 0_u64
+            fill_range(ptr, base, 64, zero_val)
+          else
+            b = 63
+            while b >= 0
+              if ((word >> b) & 1_u64) != 0_u64
+                src &-= 1
+                ptr[base + b] = ptr[src]
+              else
+                ptr[base + b] = zero_val
+              end
+              b &-= 1
+            end
+          end
+          w &-= 1
+        end
+      end
+    end
+
+    # Scatters dense values from `src` forward into `dst[0, length]` according to
+    # set bits in `self`, filling null slots with `zero_val`.
+    def scatter_dense_from(
+      dst : Pointer(T),
+      src : Pointer(T),
+      length : Int32,
+      zero_val : T = T.zero,
+    ) : Nil forall T
+      if length < 0 || length > @length
+        raise IndexOutOfBoundsError.new(
+          "scatter_dense_from length #{length} out of bounds for ValidityBitmap length #{@length}"
+        )
+      end
+      return if length == 0
+
+      full_words = length >> 6
+      rem = length & 63
+      v_ptr = @buffer.data_ptr
+      v_byte_len = @buffer.byte_length
+      bit_off = @bit_offset.to_i64
+      src_idx = 0
+      row = 0
+
+      if full_words > 0
+        if @bit_offset == 0 && v_byte_len >= full_words.to_i64 * 8_i64 && (v_ptr.address & 7_u64) == 0_u64
+          v_words = @buffer.as_ptr(UInt64)
+          w = 0
+          while w < full_words
+            word = v_words[w]
+            if word == UInt64::MAX
+              Intrinsics.memcpy((dst + row).as(Void*), (src + src_idx).as(Void*), (64_i64 * sizeof(T).to_i64).to_u64, false)
+              src_idx &+= 64
+              row &+= 64
+            elsif word == 0_u64
+              fill_range(dst, row, 64, zero_val)
+              row &+= 64
+            else
+              64.times do
+                if (word & 1_u64) != 0_u64
+                  dst[row] = src[src_idx]
+                  src_idx &+= 1
+                else
+                  dst[row] = zero_val
+                end
+                word >>= 1
+                row &+= 1
+              end
+            end
+            w &+= 1
+          end
+        else
+          w = 0
+          while w < full_words
+            word = ValidityBitmap.read_word_at(v_ptr, v_byte_len, bit_off + (w.to_i64 << 6))
+            if word == UInt64::MAX
+              Intrinsics.memcpy((dst + row).as(Void*), (src + src_idx).as(Void*), (64_i64 * sizeof(T).to_i64).to_u64, false)
+              src_idx &+= 64
+              row &+= 64
+            elsif word == 0_u64
+              fill_range(dst, row, 64, zero_val)
+              row &+= 64
+            else
+              64.times do
+                if (word & 1_u64) != 0_u64
+                  dst[row] = src[src_idx]
+                  src_idx &+= 1
+                else
+                  dst[row] = zero_val
+                end
+                word >>= 1
+                row &+= 1
+              end
+            end
+            w &+= 1
+          end
+        end
+      end
+
+      if rem > 0
+        word = ValidityBitmap.read_word_at(v_ptr, v_byte_len, bit_off + (full_words.to_i64 << 6))
+        mask = (1_u64 << rem) - 1_u64
+        word &= mask
+        if word == mask
+          Intrinsics.memcpy((dst + row).as(Void*), (src + src_idx).as(Void*), (rem.to_i64 * sizeof(T).to_i64).to_u64, false)
+        elsif word == 0_u64
+          fill_range(dst, row, rem, zero_val)
+        else
+          rem.times do
+            if (word & 1_u64) != 0_u64
+              dst[row] = src[src_idx]
+              src_idx &+= 1
+            else
+              dst[row] = zero_val
+            end
+            word >>= 1
+            row &+= 1
+          end
+        end
+      end
+    end
+
+    # Gathers dictionary entries `dict[indices[k]]` into `dst[0, length]` according
+    # to set bits in `self` (where `indices` holds one dense index per valid slot),
+    # filling null slots with `zero_val`.
+    def gather_with_validity(
+      dst : Pointer(T),
+      dict : Pointer(T),
+      indices : Pointer(UInt32) | Pointer(Int32),
+      length : Int32,
+      zero_val : T = T.zero,
+    ) : Nil forall T
+      if length < 0 || length > @length
+        raise IndexOutOfBoundsError.new(
+          "gather_with_validity length #{length} out of bounds for ValidityBitmap length #{@length}"
+        )
+      end
+      return if length == 0
+
+      case indices
+      when Pointer(UInt32)
+        gather_with_validity_typed(dst, dict, indices, length, zero_val)
+      when Pointer(Int32)
+        gather_with_validity_typed(dst, dict, indices, length, zero_val)
+      end
+    end
+
+    private def gather_with_validity_typed(
+      dst : Pointer(T),
+      dict : Pointer(T),
+      indices : Pointer(I),
+      length : Int32,
+      zero_val : T,
+    ) : Nil forall T, I
+      full_words = length >> 6
+      rem = length & 63
+      v_ptr = @buffer.data_ptr
+      v_byte_len = @buffer.byte_length
+      bit_off = @bit_offset.to_i64
+      idx_pos = 0
+      row = 0
+
+      if full_words > 0
+        if (@bit_offset & 7) == 0
+          base_ptr = v_ptr + (@bit_offset >> 3)
+          word_aligned = (base_ptr.address & 7_u64) == 0_u64
+          w = 0
+          while w < full_words
+            word = if word_aligned
+                     base_ptr.as(Pointer(UInt64))[w]
+                   else
+                     tmp = 0_u64
+                     Intrinsics.memcpy(pointerof(tmp).as(Void*), (base_ptr + (w.to_i64 << 3)).as(Void*), 8_u64, false)
+                     tmp
+                   end
+            if word == UInt64::MAX
+              k = 0
+              while k < 64
+                dst[row + k] = dict[indices[idx_pos + k]]
+                k &+= 1
+              end
+              idx_pos &+= 64
+              row &+= 64
+            elsif word == 0_u64
+              fill_range(dst, row, 64, zero_val)
+              row &+= 64
+            else
+              64.times do
+                if (word & 1_u64) != 0_u64
+                  dst[row] = dict[indices[idx_pos]]
+                  idx_pos &+= 1
+                else
+                  dst[row] = zero_val
+                end
+                word >>= 1
+                row &+= 1
+              end
+            end
+            w &+= 1
+          end
+        else
+          w = 0
+          while w < full_words
+            word = ValidityBitmap.read_word_at(v_ptr, v_byte_len, bit_off + (w.to_i64 << 6))
+            if word == UInt64::MAX
+              k = 0
+              while k < 64
+                dst[row + k] = dict[indices[idx_pos + k]]
+                k &+= 1
+              end
+              idx_pos &+= 64
+              row &+= 64
+            elsif word == 0_u64
+              fill_range(dst, row, 64, zero_val)
+              row &+= 64
+            else
+              64.times do
+                if (word & 1_u64) != 0_u64
+                  dst[row] = dict[indices[idx_pos]]
+                  idx_pos &+= 1
+                else
+                  dst[row] = zero_val
+                end
+                word >>= 1
+                row &+= 1
+              end
+            end
+            w &+= 1
+          end
+        end
+      end
+
+      if rem > 0
+        word = ValidityBitmap.read_word_at(v_ptr, v_byte_len, bit_off + (full_words.to_i64 << 6))
+        mask = (1_u64 << rem) - 1_u64
+        word &= mask
+        if word == mask
+          k = 0
+          while k < rem
+            dst[row + k] = dict[indices[idx_pos + k]]
+            k &+= 1
+          end
+        elsif word == 0_u64
+          fill_range(dst, row, rem, zero_val)
+        else
+          rem.times do
+            if (word & 1_u64) != 0_u64
+              dst[row] = dict[indices[idx_pos]]
+              idx_pos &+= 1
+            else
+              dst[row] = zero_val
+            end
+            word >>= 1
+            row &+= 1
+          end
+        end
+      end
+    end
+
+    @[AlwaysInline]
+    private def fill_range(ptr : Pointer(T), start_idx : Int32, count : Int32, val : T) : Nil forall T
+      i = 0
+      while i < count
+        ptr[start_idx + i] = val
+        i &+= 1
+      end
+    end
+
     private def mask_trailing_bits(words : Pointer(UInt64), length : Int32) : Nil
       rem = length & 63
       if rem > 0
