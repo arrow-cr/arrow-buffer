@@ -1,10 +1,16 @@
 module Arrow
+  # Base exception class for all Arrow-related runtime errors.
   class Error < Exception
   end
 
+  # Raised when an allocation or reservation would exceed a `MemoryPool`'s
+  # configured `limit_bytes` or when the underlying OS allocator fails.
   class MemoryLimitError < Error
+    # Number of bytes requested by the failing allocation or reservation.
     getter requested : Int64
+    # Bytes currently accounted as in-use by the pool at the time of failure.
     getter used : Int64
+    # Configured byte limit on the pool (or `Int64::MAX` on OS allocation failure).
     getter limit : Int64
 
     def initialize(@requested : Int64, @used : Int64, @limit : Int64, message : String? = nil)
@@ -12,21 +18,27 @@ module Arrow
     end
   end
 
+  # Raised when an operation receives an incompatible or unexpected `DataType` or array type.
   class TypeError < Error
   end
 
+  # Raised when a schema validation, column lookup, or schema compatibility check fails.
   class SchemaError < Error
   end
 
+  # Raised when a strict type cast fails due to overflow, precision loss, or invalid input.
   class CastError < Error
   end
 
+  # Raised on checked arithmetic errors such as integer overflow or division by zero.
   class ArithmeticError < Error
   end
 
+  # Raised when an element, bit, byte, or field index falls outside valid bounds.
   class IndexOutOfBoundsError < Error
   end
 
+  # Raised when an operation, encoding, or data type is not supported by the requested code path.
   class UnsupportedError < Error
   end
 

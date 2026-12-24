@@ -1,13 +1,7 @@
 require "./memory_pool"
 
 module Arrow
-  # Internal reference-counted owner of a single 64-byte aligned off-GC
-  # allocation. Multiple `AlignedBuffer` views (slices) may share one
-  # `RawAllocation` with zero copies.
-  #
-  # When all views are released, the underlying pointer is immediately
-  # recycled into the `MemoryPool`'s slab cache (or freed directly if
-  # triggered from a GC finalizer).
+  # :nodoc:
   class RawAllocation
     getter pointer : Pointer(UInt8)
     getter capacity : Int64
@@ -103,6 +97,15 @@ module Arrow
   # - Zero-copy slicing (`slice(byte_offset, byte_length)`)
   # - Typed pointer access (`as_ptr(T)`) for LLVM auto-vectorized loops
   # - Deterministic `release` for immediate slab recycling + GC finalizer safety net
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # buf = Arrow::AlignedBuffer.from_bytes("hello arrow".to_slice, pool: pool)
+  # sub = buf.slice(6, 5)
+  # String.new(sub.to_slice) # => "arrow"
+  # sub.release
+  # buf.release
+  # ```
   class AlignedBuffer
     getter allocation : RawAllocation
     getter byte_offset : Int64
@@ -110,6 +113,8 @@ module Arrow
 
     @released = Atomic(Bool).new(false)
 
+    # Allocates a new 64-byte aligned buffer of `byte_length` bytes from `pool`.
+    # When `zero` is `true`, all bytes are guaranteed zero-initialized.
     def self.allocate(
       byte_length : Int,
       pool : MemoryPool = MemoryPool.default,
@@ -123,6 +128,7 @@ module Arrow
       new(unchecked_allocation: alloc, byte_offset: 0_i64, byte_length: len)
     end
 
+    # Copies `bytes` into a newly allocated 64-byte aligned buffer from `pool`.
     def self.from_bytes(bytes : Bytes, pool : MemoryPool = MemoryPool.default) : AlignedBuffer
       buf = allocate(bytes.size, pool: pool, zero: false)
       if bytes.size > 0
@@ -147,6 +153,7 @@ module Arrow
     protected def initialize(*, unchecked_allocation @allocation : RawAllocation, @byte_offset : Int64, @byte_length : Int64)
     end
 
+    # Returns `byte_length` as `Int32`, raising `OverflowError` if it exceeds `Int32::MAX`.
     def size : Int32
       if @byte_length > Int32::MAX
         raise OverflowError.new("AlignedBuffer byte_length #{@byte_length} exceeds Int32::MAX")
@@ -154,15 +161,18 @@ module Arrow
       @byte_length.to_i32
     end
 
+    # Returns `true` if `#release` has already been called on this handle.
     @[AlwaysInline]
     def released? : Bool
       @released.get(:relaxed)
     end
 
+    # Returns the `MemoryPool` that owns this buffer's underlying allocation.
     def pool : MemoryPool
       @allocation.pool
     end
 
+    # Returns the total allocated capacity in bytes of the backing allocation.
     def capacity : Int64
       @allocation.capacity
     end
@@ -391,6 +401,15 @@ module Arrow
   #
   # Eliminates untyped byte offset bookkeeping and `memcpy` overhead on hot append
   # paths via a direct typed `Pointer(T)` and single-branch `grow` check.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # builder = Arrow::TypedBufferBuilder(Int32).new(4, pool: pool)
+  # builder << 1 << 2 << 3
+  # buf = builder.finish
+  # buf.as_slice(Int32).to_a # => [1, 2, 3]
+  # buf.release
+  # ```
   class TypedBufferBuilder(T)
     include Indexable::Mutable(T)
 

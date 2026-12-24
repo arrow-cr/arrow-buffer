@@ -3,6 +3,13 @@ require "./memory_pool"
 module Arrow
   # Shared low-level byte comparison, equality, and fast hashing primitives
   # operating directly on raw `Pointer(UInt8)` without GC allocations.
+  #
+  # ```
+  # a = "alpha".to_slice
+  # b = "beta".to_slice
+  # Arrow::BytesUtil.compare_raw_bytes(a.to_unsafe, a.size, b.to_unsafe, b.size) # => -1
+  # Arrow::BytesUtil.fast_hash_bytes(a.to_unsafe, a.size) != 0_u64               # => true
+  # ```
   module BytesUtil
     extend self
 

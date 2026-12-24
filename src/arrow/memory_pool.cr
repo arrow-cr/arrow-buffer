@@ -2,9 +2,7 @@ require "sync"
 require "./errors"
 
 module Arrow
-  # Low-level C bindings for 64-byte aligned, off-GC allocations.
-  # Columnar payloads are never allocated on Boehm GC, preventing
-  # stop-the-world scanning pauses during high-throughput streaming.
+  # :nodoc:
   lib AlignedLibC
     fun posix_memalign(memptr : Void**, alignment : LibC::SizeT, size : LibC::SizeT) : LibC::Int
     fun free(ptr : Void*) : Void
@@ -40,6 +38,15 @@ module Arrow
   #   micro-batches recycle memory without calling into the OS allocator.
   #
   # Thread-safe across `Fiber::ExecutionContext::Parallel` workers.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new(limit_bytes: 16_i64 * 1024 * 1024)
+  # buf = Arrow::AlignedBuffer.allocate(1024, pool: pool, zero: true)
+  # pool.used_bytes # => 1024
+  # buf.release
+  # pool.used_bytes # => 0
+  # pool.trim_cache
+  # ```
   class MemoryPool
     MIN_SLAB_SHIFT =  6 # 64 bytes
     MAX_SLAB_SHIFT = 23 # 8 MiB
@@ -110,30 +117,37 @@ module Arrow
       @slabs = Array(Array(RawAllocation)).new(SLAB_BUCKETS) { [] of RawAllocation }
     end
 
+    # Current bytes held by live allocations and manual reservations.
     def used_bytes : Int64
       @used_bytes.get
     end
 
+    # High-water mark of `used_bytes` observed over the lifetime of this pool.
     def peak_bytes : Int64
       @peak_bytes.get(:relaxed)
     end
 
+    # Number of currently live (unreleased) off-GC buffer allocations.
     def live_allocations : Int64
       @live_allocations.get(:relaxed)
     end
 
+    # Bytes currently retained in the pool's slab cache for fast reuse.
     def cached_bytes : Int64
       @cached_bytes.get
     end
 
+    # Combined live and slab-cached bytes (`used_bytes + cached_bytes`).
     def total_allocated_bytes : Int64
       @used_bytes.get + @cached_bytes.get
     end
 
+    # Total allocations satisfied from the slab cache without hitting the OS allocator.
     def slab_hits : Int64
       @slab_hits.get(:relaxed)
     end
 
+    # Total allocations that missed the slab cache and called into the OS allocator.
     def slab_misses : Int64
       @slab_misses.get(:relaxed)
     end
@@ -562,16 +576,19 @@ module Arrow
     def initialize(@pool : MemoryPool)
     end
 
+    # Returns the number of bytes currently held by this reservation.
     def bytes : Int64
       @bytes.get
     end
 
+    # Reserves an additional `delta` bytes from the backing `MemoryPool`.
     def grow(delta : Int64) : Nil
       return if delta <= 0
       @pool.reserve(delta)
       @bytes.add(delta)
     end
 
+    # Releases up to `delta` bytes back to the backing `MemoryPool`.
     def shrink(delta : Int64) : Nil
       return if delta <= 0
       loop do
@@ -586,6 +603,7 @@ module Arrow
       end
     end
 
+    # Releases all bytes held by this reservation back to the backing `MemoryPool`.
     def release : Nil
       prev = @bytes.swap(0_i64)
       @pool.unreserve(prev) if prev > 0

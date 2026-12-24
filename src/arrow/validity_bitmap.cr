@@ -4,7 +4,16 @@ module Arrow
   # Arrow-compatible LSB-first bit-packed validity bitmap (`1` = valid, `0` = null).
   #
   # Supports zero-copy slicing at arbitrary bit offsets, thread-safe lazy popcount,
-  # and word-wise (`UInt64`) bitwise combination & hardware popcount.
+  # and word-wise (`UInt64`) bitwise combination, scatter/gather, & hardware popcount.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # bm = Arrow::ValidityBitmap.from_bools([true, false, true, true], pool: pool)
+  # bm.valid?(0)  # => true
+  # bm.null?(1)   # => true
+  # bm.null_count # => 1
+  # bm.release
+  # ```
   class ValidityBitmap
     getter buffer : AlignedBuffer
     getter bit_offset : Int32
@@ -12,10 +21,12 @@ module Arrow
 
     @null_count : Atomic(Int32)
 
+    # Returns the minimum number of bytes required to store `bit_count` bits.
     def self.bytes_for_bits(bit_count : Int32) : Int32
       ((bit_count.to_i64 + 7_i64) >> 3).to_i32
     end
 
+    # Returns the minimum number of 64-bit words required to store `bit_count` bits.
     def self.words_for_bits(bit_count : Int32) : Int32
       ((bit_count.to_i64 + 63_i64) >> 6).to_i32
     end
@@ -83,6 +94,7 @@ module Arrow
       new(buf, 0, length, valid ? 0 : length)
     end
 
+    # Builds a `ValidityBitmap` from an enumerable of booleans (`true` = valid, `false` = null).
     def self.from_bools(
       values : Enumerable(Bool),
       pool : MemoryPool = MemoryPool.default,
@@ -127,12 +139,14 @@ module Arrow
       end
     end
 
+    # Returns `true` if the bit at `index` is set (valid).
     @[AlwaysInline]
     def valid?(index : Int32) : Bool
       bit_idx = @bit_offset.to_i64 + index.to_i64
       ((@buffer.data_ptr[bit_idx >> 3] >> (bit_idx & 7_i64)) & 1_u8) != 0_u8
     end
 
+    # Returns `true` if the bit at `index` is unset (null).
     @[AlwaysInline]
     def null?(index : Int32) : Bool
       !valid?(index)
@@ -152,10 +166,12 @@ module Arrow
       nc
     end
 
+    # Returns `true` if every bit in this bitmap is valid (zero nulls).
     def all_valid? : Bool
       null_count == 0
     end
 
+    # Returns `true` if every bit in this bitmap is null.
     def all_null? : Bool
       null_count == @length
     end
@@ -180,6 +196,7 @@ module Arrow
       end
     end
 
+    # Retains the underlying buffer and returns a new `ValidityBitmap` handle.
     def retain : ValidityBitmap
       cached = @null_count.get(:relaxed)
       ret_buf = @buffer.retain
@@ -191,6 +208,7 @@ module Arrow
       end
     end
 
+    # Releases this bitmap's reference to its backing `AlignedBuffer`.
     def release : Nil
       @buffer.release
     end
