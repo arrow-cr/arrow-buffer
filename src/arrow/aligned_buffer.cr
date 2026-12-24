@@ -107,8 +107,11 @@ module Arrow
   # buf.release
   # ```
   class AlignedBuffer
+    # :nodoc:
     getter allocation : RawAllocation
+    # Starting byte offset of this view within the underlying allocation.
     getter byte_offset : Int64
+    # Length of this view in bytes.
     getter byte_length : Int64
 
     @released = Atomic(Bool).new(false)
@@ -137,6 +140,9 @@ module Arrow
       buf
     end
 
+    # Creates a bounded view over an existing allocation starting at `byte_offset`
+    # with length `byte_length`. Raises `ArgumentError` or `IndexOutOfBoundsError`
+    # if the range is invalid.
     def initialize(@allocation : RawAllocation, byte_offset : Int, byte_length : Int)
       @byte_offset = byte_offset.to_i64
       @byte_length = byte_length.to_i64
@@ -270,13 +276,26 @@ module Arrow
   # Growable off-GC byte builder backed by `MemoryPool`.
   # Amortized O(1) appends; converts to an `AlignedBuffer` with zero extra copy
   # via `#finish`.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # builder = Arrow::BufferBuilder.new(16, pool: pool)
+  # builder.append("hi".to_slice)
+  # builder.append_value(42_u16)
+  # buf = builder.finish
+  # buf.size # => 4
+  # buf.release
+  # ```
   class BufferBuilder
+    # Backing `MemoryPool` used for buffer allocations.
     getter pool : MemoryPool
+    # Number of bytes currently written into this builder.
     getter byte_length : Int64 = 0_i64
 
     @allocation : RawAllocation?
     @capacity : Int64 = 0_i64
 
+    # Creates a new `BufferBuilder` pre-allocating at least `initial_capacity` bytes from `pool`.
     def initialize(initial_capacity : Int = 64, @pool : MemoryPool = MemoryPool.default)
       cap_req = initial_capacity.to_i64
       raise ArgumentError.new("Negative BufferBuilder initial_capacity: #{cap_req}") if cap_req < 0
@@ -287,6 +306,7 @@ module Arrow
       end
     end
 
+    # Returns `#byte_length` as `Int32`, raising `OverflowError` if it exceeds `Int32::MAX`.
     def size : Int32
       if @byte_length > Int32::MAX
         raise OverflowError.new("BufferBuilder byte_length #{@byte_length} exceeds Int32::MAX")
@@ -294,6 +314,7 @@ module Arrow
       @byte_length.to_i32
     end
 
+    # Returns a raw pointer to the start of the builder's backing memory.
     @[AlwaysInline]
     def data_ptr : Pointer(UInt8)
       if alloc = @allocation
@@ -303,6 +324,7 @@ module Arrow
       end
     end
 
+    # Ensures there is capacity for at least `additional` more bytes without reallocating.
     @[AlwaysInline]
     def ensure_capacity(additional : Int) : Nil
       add_i64 = additional.to_i64
@@ -333,6 +355,7 @@ module Arrow
       @capacity = alloc.capacity
     end
 
+    # Copies `count` bytes from `src` to the end of the builder.
     @[AlwaysInline]
     def append_bytes(src : Pointer(UInt8), count : Int32) : Nil
       return if count <= 0
@@ -341,11 +364,13 @@ module Arrow
       @byte_length += count.to_i64
     end
 
+    # Appends all bytes from `bytes` to the builder.
     @[AlwaysInline]
     def append(bytes : Bytes) : Nil
       append_bytes(bytes.to_unsafe, bytes.size)
     end
 
+    # Appends the raw in-memory byte representation of `value` to the builder.
     @[AlwaysInline]
     def append_value(value : T) : Nil forall T
       sz = sizeof(T)
@@ -355,6 +380,7 @@ module Arrow
       @byte_length += sz.to_i64
     end
 
+    # Advances `#byte_length` by `count` bytes after writing directly via `#data_ptr`.
     @[AlwaysInline]
     def advance(count : Int) : Nil
       @byte_length += count.to_i64
@@ -387,6 +413,7 @@ module Arrow
       end
     end
 
+    # Releases the backing allocation and resets this builder to empty.
     def release : Nil
       if alloc = @allocation
         @allocation = nil
@@ -413,6 +440,7 @@ module Arrow
   class TypedBufferBuilder(T)
     include Indexable::Mutable(T)
 
+    # Backing `MemoryPool` used for allocations.
     getter pool : MemoryPool
 
     @allocation : RawAllocation? = nil
@@ -420,6 +448,7 @@ module Arrow
     @length : Int32 = 0
     @capacity : Int32 = 0
 
+    # Creates a new `TypedBufferBuilder(T)` pre-allocating space for `initial_capacity` elements.
     def initialize(initial_capacity : Int32 = 64, @pool : MemoryPool = MemoryPool.default)
       raise ArgumentError.new("Negative TypedBufferBuilder initial_capacity: #{initial_capacity}") if initial_capacity < 0
       if initial_capacity > 0
@@ -437,11 +466,13 @@ module Arrow
       @length
     end
 
+    # Number of elements currently written into this builder.
     @[AlwaysInline]
     def length : Int32
       @length
     end
 
+    # Current element capacity before the next reallocation.
     @[AlwaysInline]
     def capacity : Int32
       @capacity
@@ -452,16 +483,19 @@ module Arrow
       @length == 0
     end
 
+    # Total number of bytes currently occupied by written elements.
     @[AlwaysInline]
     def byte_length : Int64
       @length.to_i64 * sizeof(T).to_i64
     end
 
+    # Typed pointer to the start of the element buffer.
     @[AlwaysInline]
     def data_ptr : Pointer(T)
       @ptr.null? ? EMPTY_BUFFER_PTR.as(Pointer(T)) : @ptr
     end
 
+    # Appends a single `value` of type `T`, growing the backing buffer if needed.
     @[AlwaysInline]
     def append(value : T) : Nil
       len = @length
@@ -470,12 +504,14 @@ module Arrow
       @length = len &+ 1
     end
 
+    # Appends `value` and returns `self` for chaining.
     @[AlwaysInline]
     def <<(value : T) : self
       append(value)
       self
     end
 
+    # Bulk-appends all elements from `slice` using `memcpy`.
     def append_slice(slice : Slice(T)) : Nil
       count = slice.size
       return if count == 0
@@ -489,6 +525,7 @@ module Arrow
       @length = needed.to_i32
     end
 
+    # Ensures capacity for at least `additional` more elements without reallocating.
     def ensure_capacity(additional : Int32) : Nil
       return if additional <= 0
       needed = @length.to_i64 + additional.to_i64
@@ -523,11 +560,13 @@ module Arrow
       hasher.reference(self)
     end
 
+    # Returns a live `Slice(T)` view over the elements currently written.
     @[AlwaysInline]
     def as_slice : Slice(T)
       Slice(T).new(data_ptr, @length)
     end
 
+    # Shortens the builder to `new_length` elements without reallocating.
     def truncate(new_length : Int32) : Nil
       if new_length < 0 || new_length > @length
         raise ArgumentError.new("Invalid truncate length #{new_length} for size #{@length}")
@@ -556,6 +595,7 @@ module Arrow
       end
     end
 
+    # Releases the backing allocation and resets this builder to empty.
     def release : Nil
       if alloc = @allocation
         @allocation = nil
@@ -598,9 +638,19 @@ module Arrow
   # Write-only off-GC `IO` backed by `BufferBuilder` (from a `MemoryPool`).
   # Ideal for serializing large Parquet/Vortex/Arrow artifacts without inflating
   # the Boehm GC heap via doubling `IO::Memory` buffers.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # io = Arrow::AlignedBufferIO.new(128, pool: pool)
+  # io << "arrow-ipc"
+  # buf = io.finish
+  # String.new(buf.to_slice) # => "arrow-ipc"
+  # buf.release
+  # ```
   class AlignedBufferIO < IO
     @builder : BufferBuilder
 
+    # Creates a new `AlignedBufferIO` pre-allocating `initial_capacity` bytes from `pool`.
     def initialize(initial_capacity : Int = 65_536, pool : MemoryPool = MemoryPool.default)
       @builder = BufferBuilder.new(initial_capacity, pool: pool)
     end
@@ -622,18 +672,22 @@ module Arrow
       @builder.byte_length
     end
 
+    # Returns the total number of bytes written so far.
     def size : Int64
       @builder.byte_length
     end
 
+    # Returns a zero-copy `Bytes` view over all bytes written so far.
     def to_slice : Bytes
       Bytes.new(@builder.data_ptr, @builder.size)
     end
 
+    # Transfers ownership of the written bytes into an `AlignedBuffer` and resets this IO.
     def finish : AlignedBuffer
       @builder.finish
     end
 
+    # Releases the underlying buffer memory without producing an `AlignedBuffer`.
     def release : Nil
       @builder.release
     end

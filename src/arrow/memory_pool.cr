@@ -48,16 +48,21 @@ module Arrow
   # pool.trim_cache
   # ```
   class MemoryPool
-    MIN_SLAB_SHIFT =  6 # 64 bytes
-    MAX_SLAB_SHIFT = 23 # 8 MiB
-    SLAB_BUCKETS   = MAX_SLAB_SHIFT - MIN_SLAB_SHIFT + 1
+    # Power-of-two shift for the smallest slab bucket (`1 << 6` = 64 bytes).
+    MIN_SLAB_SHIFT = 6
+    # Power-of-two shift for the largest slab bucket (`1 << 23` = 8 MiB).
+    MAX_SLAB_SHIFT = 23
+    # Total number of power-of-two slab buckets managed by the pool.
+    SLAB_BUCKETS = MAX_SLAB_SHIFT - MIN_SLAB_SHIFT + 1
     # Allocations >= 16 KiB (1 ARM64 macOS page / 4 x86_64 pages) use direct
     # anonymous mmap/munmap on slab miss & eviction so large transient columnar
     # buffers return physical pages immediately to the OS instead of staying
     # pinned in libmalloc's MALLOC_SMALL/MALLOC_LARGE empty-page caches.
     MMAP_THRESHOLD = 16_384_i64
 
+    # Optional hard byte limit enforced across live allocations and reservations (`nil` = unbounded).
     getter limit_bytes : Int64?
+    # Maximum number of bytes retained in the slab cache for fast buffer reuse.
     getter max_cache_bytes : Int64
 
     @used_bytes = Atomic(Int64).new(0_i64)
@@ -109,6 +114,8 @@ module Arrow
     # pass an explicit session pool).
     class_getter default : MemoryPool = MemoryPool.new
 
+    # Creates a new `MemoryPool` with an optional hard `limit_bytes` cap and
+    # `max_cache_bytes` slab cache budget (defaults to 64 MiB).
     def initialize(
       @limit_bytes : Int64? = nil,
       @max_cache_bytes : Int64 = 64_i64 * 1024 * 1024,
@@ -568,11 +575,22 @@ module Arrow
 
   # Scoped manual reservation for non-buffer operator structures (e.g., hash
   # table metadata or spill staging). Thread-safe via atomic byte accounting.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # res = Arrow::MemoryReservation.new(pool)
+  # res.grow(4096_i64)
+  # res.bytes       # => 4096
+  # pool.used_bytes # => 4096
+  # res.release
+  # ```
   class MemoryReservation
+    # Backing `MemoryPool` against which bytes are reserved.
     getter pool : MemoryPool
 
     @bytes = Atomic(Int64).new(0_i64)
 
+    # Creates an empty reservation attached to `pool`.
     def initialize(@pool : MemoryPool)
     end
 
@@ -609,6 +627,7 @@ module Arrow
       @pool.unreserve(prev) if prev > 0
     end
 
+    # Releases any remaining reserved bytes when garbage collected.
     def finalize
       prev = @bytes.swap(0_i64)
       @pool.unreserve(prev) if prev > 0

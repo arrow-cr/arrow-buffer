@@ -15,8 +15,11 @@ module Arrow
   # bm.release
   # ```
   class ValidityBitmap
+    # Backing 64-byte aligned buffer holding the bit-packed validity bits.
     getter buffer : AlignedBuffer
+    # Starting bit offset within `#buffer`.
     getter bit_offset : Int32
+    # Number of logical bits represented by this bitmap.
     getter length : Int32
 
     @null_count : Atomic(Int32)
@@ -114,6 +117,8 @@ module Arrow
       new(buf, 0, length, length - valid_count)
     end
 
+    # Wraps `buffer` as a validity bitmap of `length` bits starting at `bit_offset`.
+    # If `null_count` is omitted, it is computed lazily on first access.
     def initialize(
       @buffer : AlignedBuffer,
       @bit_offset : Int32,
@@ -801,20 +806,36 @@ module Arrow
   # Mutable builder for bit-packed validity bitmaps.
   # Stays lazy (allocates nothing) until the first null is appended, so
   # all-valid columns pay zero bitmap overhead.
+  #
+  # ```
+  # pool = Arrow::MemoryPool.new
+  # builder = Arrow::ValidityBitmapBuilder.new(4, pool: pool)
+  # builder.append(true)
+  # builder.append(false)
+  # builder.append(true)
+  # bm = builder.finish.not_nil!
+  # bm.null_count # => 1
+  # bm.release
+  # ```
   class ValidityBitmapBuilder
+    # Total number of bits appended so far.
     getter length : Int32 = 0
+    # Number of null (`0`) bits appended so far.
     getter null_count : Int32 = 0
+    # Backing `MemoryPool` used once a bitmap buffer is materialized.
     getter pool : MemoryPool
 
     @buffer : AlignedBuffer? = nil
     @ptr : Pointer(UInt8) = Pointer(UInt8).null
     @capacity_bits : Int64 = 0_i64
 
+    # Creates a new `ValidityBitmapBuilder` with an optional `initial_capacity` hint in bits.
     def initialize(initial_capacity : Int32 = 0, @pool : MemoryPool = MemoryPool.default)
       raise ArgumentError.new("Negative ValidityBitmapBuilder initial_capacity: #{initial_capacity}") if initial_capacity < 0
       @capacity_bits = initial_capacity.to_i64
     end
 
+    # Appends a single validity bit (`true` = valid, `false` = null).
     @[AlwaysInline]
     def append(valid : Bool) : Nil
       len = @length
@@ -963,6 +984,7 @@ module Arrow
       end
     end
 
+    # Releases any allocated bitmap buffer and resets this builder to empty.
     def release : Nil
       if buf = @buffer
         @buffer = nil

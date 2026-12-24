@@ -13,6 +13,7 @@ module Arrow
     # Configured byte limit on the pool (or `Int64::MAX` on OS allocation failure).
     getter limit : Int64
 
+    # Creates a new `MemoryLimitError` recording the `requested`, `used`, and `limit` byte counts.
     def initialize(@requested : Int64, @used : Int64, @limit : Int64, message : String? = nil)
       super(message || "Memory limit exceeded: requested #{@requested} bytes, used #{@used}/#{@limit} bytes")
     end
