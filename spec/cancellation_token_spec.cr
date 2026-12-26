@@ -41,3 +41,35 @@ describe Arrow::CancellationToken do
     end
   end
 end
+
+describe "Arrow::CancellationToken ordering" do
+  it "keeps an explicit reason after the deadline passes" do
+    timeout = 15.milliseconds
+    tok = Arrow::CancellationToken.new(timeout)
+    tok.cancel("user pressed stop")
+    # On a stalled machine the deadline may pass before the cancellation.
+    while tok.timed_out?
+      timeout *= 2
+      tok = Arrow::CancellationToken.new(timeout)
+      tok.cancel("user pressed stop")
+    end
+    sleep timeout + 10.milliseconds
+    tok.timed_out?.should be_false
+    tok.cancelled?.should be_true
+    error = expect_raises(Arrow::CancelledError, /user pressed stop/) { tok.check! }
+    error.should_not be_a(Arrow::TimeoutError)
+  end
+
+  it "stays timed out when cancelled after the deadline" do
+    tok = Arrow::CancellationToken.new(1.millisecond)
+    sleep 5.milliseconds
+    tok.cancel("cleanup")
+    tok.timed_out?.should be_true
+    expect_raises(Arrow::TimeoutError) { tok.check! }
+  end
+
+  it "expires at once for a zero or negative timeout" do
+    expect_raises(Arrow::TimeoutError) { Arrow::CancellationToken.new(Time::Span.zero).check! }
+    expect_raises(Arrow::TimeoutError) { Arrow::CancellationToken.new(-1.second).check! }
+  end
+end

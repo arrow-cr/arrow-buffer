@@ -97,6 +97,28 @@ module Arrow
       new(buf, 0, length, valid ? 0 : length)
     end
 
+    # Pages backing `.all_null`. Private to it and never written, so its accounting stays
+    # out of every user-visible pool.
+    private ALL_NULL_POOL = MemoryPool.new(max_cache_bytes: 0_i64)
+    @@all_null_buffer = Atomic(AlignedBuffer?).new(nil)
+
+    # Returns an all-null bitmap of `length` bits without allocating per bitmap: every one
+    # shares a process-wide read-only zero region, which grows on demand to the longest
+    # bitmap requested and belongs to no `MemoryPool` of the caller. Never write to its buffer.
+    def self.all_null(length : Int32) : ValidityBitmap
+      raise ArgumentError.new("Negative ValidityBitmap length: #{length}") if length < 0
+      needed = words_for_bits(length).to_i64 * 8_i64
+      buffer = @@all_null_buffer.get(:acquire)
+      unless buffer && buffer.byte_length >= needed
+        # Superseded regions are not released: another thread may be retaining one right now.
+        # They are freed by the garbage collector once no bitmap refers to them.
+        byte_length = Math.max(needed, buffer ? buffer.byte_length * 2_i64 : 65_536_i64)
+        buffer = AlignedBuffer.allocate(byte_length, pool: ALL_NULL_POOL, zero: true)
+        @@all_null_buffer.set(buffer, :release)
+      end
+      new(buffer.retain, 0, length, length)
+    end
+
     # Builds a `ValidityBitmap` from an enumerable of booleans (`true` = valid, `false` = null).
     def self.from_bools(
       values : Enumerable(Bool),
@@ -169,6 +191,19 @@ module Arrow
       nc = @length - count_set_bits(@buffer.data_ptr, @buffer.byte_length, @bit_offset, @length)
       @null_count.set(nc, :relaxed)
       nc
+    ensure
+      Arrow.keep_alive(self)
+    end
+
+    # Raises `ValidationError` unless the null count given at construction (e.g. one read
+    # from a file) matches the bits.
+    def validate! : Nil
+      claimed = null_count
+      actual = @length - count_set_bits(@buffer.data_ptr, @buffer.byte_length, @bit_offset, @length)
+      return if claimed == actual
+      raise ValidationError.new("ValidityBitmap claims #{claimed} nulls but has #{actual}")
+    ensure
+      Arrow.keep_alive(self)
     end
 
     # Returns `true` if every bit in this bitmap is valid (zero nulls).
@@ -223,13 +258,13 @@ module Arrow
       raise ArgumentError.new("Bitmap length mismatch: #{@length} vs #{other.length}") unless @length == other.length
 
       words = ValidityBitmap.words_for_bits(@length)
+      a_ptr = @buffer.data_ptr
+      b_ptr = other.buffer.data_ptr
       out_buf = AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: pool, zero: false)
       out_words = out_buf.as_ptr(UInt64)
 
       if words > 0
-        a_ptr = @buffer.data_ptr
         a_len = @buffer.byte_length
-        b_ptr = other.buffer.data_ptr
         b_len = other.buffer.byte_length
         full_words = @length >> 6
 
@@ -263,6 +298,8 @@ module Arrow
       end
 
       ValidityBitmap.new(out_buf, 0, @length)
+    ensure
+      Arrow.keep_alive(self, other)
     end
 
     # Word-wise bitwise OR of two equal-length bitmaps (word-accelerated for any bit_offset).
@@ -270,13 +307,13 @@ module Arrow
       raise ArgumentError.new("Bitmap length mismatch: #{@length} vs #{other.length}") unless @length == other.length
 
       words = ValidityBitmap.words_for_bits(@length)
+      a_ptr = @buffer.data_ptr
+      b_ptr = other.buffer.data_ptr
       out_buf = AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: pool, zero: false)
       out_words = out_buf.as_ptr(UInt64)
 
       if words > 0
-        a_ptr = @buffer.data_ptr
         a_len = @buffer.byte_length
-        b_ptr = other.buffer.data_ptr
         b_len = other.buffer.byte_length
         full_words = @length >> 6
 
@@ -310,16 +347,18 @@ module Arrow
       end
 
       ValidityBitmap.new(out_buf, 0, @length)
+    ensure
+      Arrow.keep_alive(self, other)
     end
 
     # Word-wise bitwise NOT of this bitmap (word-accelerated for any bit_offset).
     def bitwise_not(pool : MemoryPool = MemoryPool.default) : ValidityBitmap
       words = ValidityBitmap.words_for_bits(@length)
+      a_ptr = @buffer.data_ptr
       out_buf = AlignedBuffer.allocate(words.to_i64 * 8_i64, pool: pool, zero: false)
       out_words = out_buf.as_ptr(UInt64)
 
       if words > 0
-        a_ptr = @buffer.data_ptr
         a_len = @buffer.byte_length
         full_words = @length >> 6
 
@@ -347,6 +386,8 @@ module Arrow
       end
 
       ValidityBitmap.new(out_buf, 0, @length)
+    ensure
+      Arrow.keep_alive(self)
     end
 
     # Combines two optional validity bitmaps (nil means "all valid").
@@ -386,6 +427,15 @@ module Arrow
         )
       end
       return if length == 0
+
+      # Values are moved by walking backwards from `non_null_count`: a wrong count would
+      # read outside the dense prefix, so it is checked against the bits themselves.
+      set_bits = count_set_bits(@buffer.data_ptr, @buffer.byte_length, @bit_offset, length)
+      if set_bits != non_null_count
+        raise ArgumentError.new(
+          "scatter_dense_in_place non_null_count #{non_null_count} does not match #{set_bits} set bits"
+        )
+      end
 
       if non_null_count == 0
         fill_range(ptr, 0, length, zero_val)
@@ -482,6 +532,8 @@ module Arrow
           w &-= 1
         end
       end
+    ensure
+      Arrow.keep_alive(self)
     end
 
     # Scatters dense values from `src` forward into `dst[0, length]` according to
@@ -583,6 +635,8 @@ module Arrow
           end
         end
       end
+    ensure
+      Arrow.keep_alive(self)
     end
 
     # Gathers dictionary entries `dict[indices[k]]` into `dst[0, length]` according
@@ -720,6 +774,8 @@ module Arrow
           end
         end
       end
+    ensure
+      Arrow.keep_alive(self)
     end
 
     @[AlwaysInline]
@@ -844,7 +900,7 @@ module Arrow
           grow_bits(len.to_i64 + 1_i64) if len.to_i64 >= @capacity_bits
           @ptr[len >> 3] |= (1_u8 << (len & 7))
         end
-        @length = len &+ 1
+        @length = len + 1
       else
         if @ptr.null?
           materialize_bitmap_if_needed(len.to_i64 + 1_i64)
@@ -852,7 +908,7 @@ module Arrow
           grow_bits(len.to_i64 + 1_i64)
         end
         # Bit is already 0 from zero-initialization
-        @length = len &+ 1
+        @length = len + 1
         @null_count &+= 1
       end
     end
@@ -958,6 +1014,8 @@ module Arrow
 
       @length = new_len.to_i32
       @null_count += bm_nulls
+    ensure
+      Arrow.keep_alive(bm)
     end
 
     # Returns `nil` when all appended rows were valid (zero overhead!).

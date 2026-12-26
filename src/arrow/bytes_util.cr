@@ -97,6 +97,15 @@ module Arrow
       end
     end
 
+    # Hashes two 64-bit words (e.g. the 16 bytes of an inline `StringView` slot).
+    # Every input bit reaches the low output bits, so callers may mask the result
+    # directly into a power-of-two table. Always returns a non-zero `UInt64`.
+    @[AlwaysInline]
+    def fast_hash_words(w0 : UInt64, w1 : UInt64) : UInt64
+      h = wymix(w0 ^ WY_S0, w1 ^ WY_S1)
+      h == 0_u64 ? 1_u64 : h
+    end
+
     # Fast wyhash-based 64-bit hash over a raw byte span.
     # Always returns a non-zero `UInt64` so `0_u64` can be used as an empty-slot sentinel.
     @[AlwaysInline]

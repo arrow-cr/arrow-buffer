@@ -235,3 +235,44 @@ describe "Arrow::ValidityBitmap scatter & gather helpers" do
     end
   end
 end
+
+describe "Arrow::ValidityBitmap safety" do
+  it "rejects a scatter count that does not match the set bits" do
+    pool = Arrow::MemoryPool.new
+    bm = Arrow::ValidityBitmap.from_bools([true, false, true, true, false], pool: pool)
+    values = [1, 2, 3, 0, 0]
+    [0, 1, 2, 4, 5].each do |count|
+      expect_raises(ArgumentError, /set bits/) { bm.scatter_dense_in_place(values.to_unsafe, 5, count) }
+    end
+    values.should eq([1, 2, 3, 0, 0])
+    # The count refers to the scattered prefix, not to the whole bitmap.
+    bm.scatter_dense_in_place(values.to_unsafe, 3, 2)
+    values.should eq([1, 0, 2, 0, 0])
+    bm.release
+  end
+
+  it "detects a null count that contradicts the bits" do
+    pool = Arrow::MemoryPool.new
+    buf = Arrow::AlignedBuffer.from_bytes(Bytes[0b0101], pool: pool)
+    Arrow::ValidityBitmap.new(buf, 0, 4, 2).validate!
+    Arrow::ValidityBitmap.new(buf, 0, 4).validate!
+    expect_raises(Arrow::ValidationError, /claims 0 nulls but has 2/) { Arrow::ValidityBitmap.new(buf, 0, 4, 0).validate! }
+    buf.release
+  end
+
+  it "builds all-null bitmaps over a shared region outside every pool" do
+    used = Arrow::MemoryPool.default.used_bytes
+    small = Arrow::ValidityBitmap.all_null(10)
+    big = Arrow::ValidityBitmap.all_null(5_000_000)
+    small.all_null?.should be_true
+    big.null_count.should eq(5_000_000)
+    big.validate!
+    big.valid?(4_999_999).should be_false
+    big.slice(4_999_990, 10).null_count.should eq(10)
+    Arrow::ValidityBitmap.all_null(20).buffer.data_ptr.should eq(big.buffer.data_ptr)
+    small.release
+    big.release
+    Arrow::ValidityBitmap.all_null(0).length.should eq(0)
+    Arrow::MemoryPool.default.used_bytes.should eq(used)
+  end
+end

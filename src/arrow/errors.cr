@@ -39,6 +39,15 @@ module Arrow
   class IndexOutOfBoundsError < Error
   end
 
+  # Raised when buffers do not form a valid Arrow array: offsets, views, keys, run ends,
+  # type ids, or null counts that contradict the data they describe.
+  class ValidationError < Error
+  end
+
+  # Raised when a buffer, or an array over it, is read, sliced or retained after its release.
+  class ReleasedError < Error
+  end
+
   # Raised when an operation, encoding, or data type is not supported by the requested code path.
   class UnsupportedError < Error
   end

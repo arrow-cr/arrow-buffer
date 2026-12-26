@@ -2,8 +2,12 @@ require "./errors"
 
 module Arrow
   # Lock-free, thread-safe cooperative cancellation token shared across
-  # streaming pipelines and RPC handlers, supporting optional wall-clock
-  # timeout deadlines.
+  # streaming pipelines and RPC handlers, supporting optional timeout deadlines.
+  #
+  # Deadlines run on the monotonic clock, so system clock changes do not move them.
+  # Whichever happens first, `#cancel` or the deadline, decides the outcome for good:
+  # a token cancelled in time keeps raising `CancelledError` with its reason after the
+  # deadline passes, and a token that timed out keeps raising `TimeoutError`.
   #
   # ```
   # token = Arrow::CancellationToken.new(timeout: 5.seconds)
@@ -15,19 +19,33 @@ module Arrow
     private class Deadline
       getter timeout : Time::Span
       getter deadline_utc : Time
+      getter instant : Time::Instant
 
-      def initialize(@timeout : Time::Span, @deadline_utc : Time)
+      def initialize(@timeout : Time::Span)
+        @deadline_utc = Time.utc + @timeout
+        @instant = Time.instant + @timeout
+      end
+
+      @[AlwaysInline]
+      def passed? : Bool
+        Time.instant >= @instant
       end
     end
 
-    @cancelled = Atomic(Bool).new(false)
+    private enum State : UInt8
+      Active
+      Cancelled
+      TimedOut
+    end
+
+    @state = Atomic(State).new(State::Active)
     @reason = Atomic(String?).new(nil)
     @deadline = Atomic(Deadline?).new(nil)
 
-    # Creates a new token with an optional wall-clock `timeout`.
+    # Creates a new token with an optional `timeout` starting now.
     def initialize(timeout : Time::Span? = nil)
       if t = timeout
-        @deadline.set(Deadline.new(t, Time.utc + t), :release)
+        @deadline.set(Deadline.new(t), :release)
       end
     end
 
@@ -36,24 +54,26 @@ module Arrow
       @deadline.get(:acquire).try(&.timeout)
     end
 
-    # Returns the absolute UTC deadline computed from `timeout`, if any.
+    # Returns the wall-clock time of the deadline as estimated when the timeout was set, if any.
+    # Informational only: expiry is decided by the monotonic clock.
     def deadline_utc : Time?
       @deadline.get(:acquire).try(&.deadline_utc)
     end
 
-    # Attaches a wall-clock timeout if one has not already been configured.
+    # Attaches a timeout starting now if one has not already been configured.
     def apply_timeout!(timeout : Time::Span) : Nil
       return if @deadline.get(:acquire)
-      @deadline.compare_and_set(nil, Deadline.new(timeout, Time.utc + timeout), :release, :relaxed)
+      @deadline.compare_and_set(nil, Deadline.new(timeout), :release, :relaxed)
     end
 
     # Marks this token as cancelled with an optional diagnostic `reason`.
-    @[AlwaysInline]
+    # The first reason given is kept. Has no effect on the outcome once the deadline passed.
     def cancel(reason : String? = nil) : Nil
       if reason
         @reason.compare_and_set(nil, reason, :release, :relaxed)
       end
-      @cancelled.set(true, :release)
+      return if timed_out?
+      @state.compare_and_set(State::Active, State::Cancelled, :acquire_release, :acquire)
     end
 
     # Returns the cancellation reason supplied to `#cancel`, if any.
@@ -61,36 +81,43 @@ module Arrow
       @reason.get(:acquire)
     end
 
-    # Returns `true` if a timeout deadline is configured and has elapsed.
+    # Returns `true` if the timeout deadline elapsed before any explicit `#cancel`.
     @[AlwaysInline]
     def timed_out? : Bool
-      if dl = @deadline.get(:acquire)
-        Time.utc >= dl.deadline_utc
-      else
-        false
-      end
+      current_state.timed_out?
     end
 
     # Returns `true` if explicitly cancelled or timed out.
     @[AlwaysInline]
     def cancelled? : Bool
-      @cancelled.get(:acquire) || timed_out?
+      !current_state.active?
     end
 
     # Raises `TimeoutError` if the deadline elapsed or `CancelledError`
     # if cooperatively cancelled. Safe to call in hot loops.
     @[AlwaysInline]
     def check! : Nil
-      if dl = @deadline.get(:acquire)
-        if Time.utc >= dl.deadline_utc
-          @cancelled.set(true, :release)
-          raise TimeoutError.new("Operation timed out after #{dl.timeout}")
-        end
+      state = current_state
+      raise_stopped(state) unless state.active?
+    end
+
+    @[AlwaysInline]
+    private def current_state : State
+      state = @state.get(:acquire)
+      return state unless state.active?
+      deadline = @deadline.get(:acquire)
+      return state unless deadline && deadline.passed?
+      previous, swapped = @state.compare_and_set(State::Active, State::TimedOut, :acquire_release, :acquire)
+      swapped ? State::TimedOut : previous
+    end
+
+    @[NoInline]
+    private def raise_stopped(state : State) : NoReturn
+      if state.timed_out?
+        raise TimeoutError.new("Operation timed out after #{timeout}")
       end
-      if @cancelled.get(:acquire)
-        r = @reason.get(:acquire)
-        raise CancelledError.new(r ? "Operation cancelled: #{r}" : "Operation cancelled")
-      end
+      r = reason
+      raise CancelledError.new(r ? "Operation cancelled: #{r}" : "Operation cancelled")
     end
   end
 end

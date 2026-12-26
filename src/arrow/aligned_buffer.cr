@@ -8,6 +8,10 @@ module Arrow
 
     @pool : MemoryPool?
     @refcount : Atomic(Int32)
+    {% if (flag?(:execution_context) || flag?(:preview_mt)) && !flag?(:arrow_gc_stress) %}
+      # The finalizer has run once.
+      @found_unused = false
+    {% end %}
 
     def self.empty(pool : MemoryPool = MemoryPool.default) : RawAllocation
       new(EMPTY_BUFFER_PTR, 0_i64, pool)
@@ -86,7 +90,19 @@ module Arrow
       end
     end
 
+    # With several threads, frees the memory only at the second garbage collection that finds
+    # it unused. The first may have interrupted another thread between reading the address of a
+    # buffer, which was the last use of its owner, and reading from it. That is no substitute
+    # for `Arrow.keep_alive`, as any number of collections may happen during a loop.
     def finalize
+      {% if (flag?(:execution_context) || flag?(:preview_mt)) && !flag?(:arrow_gc_stress) %}
+        if !@found_unused && @refcount.get(:relaxed) > 0 && @capacity > 0
+          @found_unused = true
+          # Neither takes a lock that the interrupted code may hold. The memory stays accounted for.
+          GC.add_finalizer(self)
+          return
+        end
+      {% end %}
       release_from_finalizer
     end
   end
@@ -114,7 +130,11 @@ module Arrow
     # Length of this view in bytes.
     getter byte_length : Int64
 
-    @released = Atomic(Bool).new(false)
+    # Address of the view, or `RELEASED`, so that one load both finds the bytes and
+    # tells whether they may still be read.
+    @address : Atomic(UInt64)
+
+    private RELEASED = UInt64::MAX
 
     # Allocates a new 64-byte aligned buffer of `byte_length` bytes from `pool`.
     # When `zero` is `true`, all bytes are guaranteed zero-initialized.
@@ -151,12 +171,14 @@ module Arrow
       end
       if @byte_offset > @allocation.capacity || @byte_length > @allocation.capacity - @byte_offset
         raise IndexOutOfBoundsError.new(
-          "Buffer view [#{@byte_offset}, #{@byte_offset + @byte_length}) exceeds allocation capacity #{@allocation.capacity}"
+          "Buffer view at offset #{@byte_offset} with length #{@byte_length} exceeds allocation capacity #{@allocation.capacity}"
         )
       end
+      @address = Atomic(UInt64).new((@allocation.pointer + @byte_offset).address)
     end
 
     protected def initialize(*, unchecked_allocation @allocation : RawAllocation, @byte_offset : Int64, @byte_length : Int64)
+      @address = Atomic(UInt64).new((@allocation.pointer + @byte_offset).address)
     end
 
     # Returns `byte_length` as `Int32`, raising `OverflowError` if it exceeds `Int32::MAX`.
@@ -170,7 +192,7 @@ module Arrow
     # Returns `true` if `#release` has already been called on this handle.
     @[AlwaysInline]
     def released? : Bool
-      @released.get(:relaxed)
+      @address.get(:relaxed) == RELEASED
     end
 
     # Returns the `MemoryPool` that owns this buffer's underlying allocation.
@@ -183,10 +205,24 @@ module Arrow
       @allocation.capacity
     end
 
-    # Pointer to the start of this view's bytes.
+    # Pointer to the start of this view's bytes, valid until `#release`.
+    #
+    # Raises `Arrow::ReleasedError` if this handle has been released, because its
+    # memory may already belong to another buffer. `#as_ptr`, `#as_slice` and
+    # `#to_slice` do the same. A pointer obtained earlier is not checked again.
+    #
+    # The pointer does not keep the memory from being freed by the garbage collector. Call
+    # `Arrow.keep_alive` with this buffer, or the array it belongs to, after its last use.
     @[AlwaysInline]
     def data_ptr : Pointer(UInt8)
-      @allocation.pointer + @byte_offset
+      address = @address.get(:relaxed)
+      raise_released if address == RELEASED
+      Pointer(UInt8).new(address)
+    end
+
+    @[NoInline]
+    private def raise_released : NoReturn
+      raise ReleasedError.new("AlignedBuffer of #{@byte_length} bytes was used after its release")
     end
 
     # Typed pointer to the start of this view's elements.
@@ -197,7 +233,7 @@ module Arrow
 
     # Returns a typed Crystal `Slice(T)` viewing this buffer (no copy).
     # Verifies pointer alignment for `T` and byte-length bounds.
-    # Valid only while this `AlignedBuffer` remains live.
+    # Valid only while this `AlignedBuffer` remains live, see `Arrow.keep_alive`.
     @[AlwaysInline]
     def as_slice(type : T.class, count : Int32? = nil) : Slice(T) forall T
       ptr = data_ptr
@@ -236,7 +272,7 @@ module Arrow
     end
 
     # Returns a Crystal `Bytes` slice viewing this buffer (no copy).
-    # Valid only while this `AlignedBuffer` remains live.
+    # Valid only while this `AlignedBuffer` remains live, see `Arrow.keep_alive`.
     @[AlwaysInline]
     def to_slice : Bytes
       Bytes.new(data_ptr, size)
@@ -244,12 +280,12 @@ module Arrow
 
     # Zero-copy sub-view sharing the same `RawAllocation`.
     def slice(offset : Int, length : Int) : AlignedBuffer
-      raise Error.new("Cannot slice a released AlignedBuffer") if @released.get(:relaxed)
+      raise ReleasedError.new("Cannot slice a released AlignedBuffer") if released?
       off = offset.to_i64
       len = length.to_i64
       if off < 0 || len < 0 || off > @byte_length || len > @byte_length - off
         raise IndexOutOfBoundsError.new(
-          "Buffer slice [#{off}, #{off + len}) out of bounds for length #{@byte_length}"
+          "Buffer slice at offset #{off} with length #{len} out of bounds for length #{@byte_length}"
         )
       end
 
@@ -259,7 +295,7 @@ module Arrow
 
     # Returns a new `AlignedBuffer` handle referencing the exact same range.
     def retain : AlignedBuffer
-      raise Error.new("Cannot retain a released AlignedBuffer") if @released.get(:relaxed)
+      raise ReleasedError.new("Cannot retain a released AlignedBuffer") if released?
       @allocation.retain
       AlignedBuffer.new(unchecked_allocation: @allocation, byte_offset: @byte_offset, byte_length: @byte_length)
     end
@@ -268,7 +304,7 @@ module Arrow
     # memory into the `MemoryPool` when the last handle drops.
     @[AlwaysInline]
     def release : Nil
-      return if @released.swap(true, :relaxed)
+      return if @address.swap(RELEASED, :relaxed) == RELEASED
       @allocation.release
     end
   end
@@ -359,7 +395,13 @@ module Arrow
     @[AlwaysInline]
     def append_bytes(src : Pointer(UInt8), count : Int32) : Nil
       return if count <= 0
-      ensure_capacity(count)
+      if count.to_i64 > @capacity - @byte_length
+        # Growing releases the old allocation, so rebase `src` if it points into it.
+        base = data_ptr
+        aliased = src >= base && src < base + @byte_length
+        ensure_capacity(count)
+        src = data_ptr + (src - base) if aliased
+      end
       AlignedLibC.memcpy((data_ptr + @byte_length).as(Void*), src.as(Void*), count.to_u64)
       @byte_length += count.to_i64
     end
@@ -516,10 +558,17 @@ module Arrow
       count = slice.size
       return if count == 0
       needed = @length.to_i64 + count.to_i64
-      grow(needed) if needed > @capacity.to_i64
+      src = slice.to_unsafe
+      if needed > @capacity.to_i64
+        # Growing releases the old allocation, so rebase `src` if it points into it.
+        base = @ptr
+        aliased = src >= base && src < base + @length
+        grow(needed)
+        src = @ptr + (src - base) if aliased
+      end
       AlignedLibC.memcpy(
         (@ptr + @length).as(Void*),
-        slice.to_unsafe.as(Void*),
+        src.as(Void*),
         (count.to_i64 * sizeof(T).to_i64).to_u64
       )
       @length = needed.to_i32

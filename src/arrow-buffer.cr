@@ -1,9 +1,13 @@
 require "./arrow/errors"
+require "./arrow/keep_alive"
 require "./arrow/cancellation_token"
 require "./arrow/memory_pool"
 require "./arrow/aligned_buffer"
 require "./arrow/validity_bitmap"
 require "./arrow/bytes_util"
+{% if flag?(:arrow_gc_stress) %}
+  require "./arrow/gc_stress"
+{% end %}
 
 # Root namespace for the `arrow-cr` Apache Arrow columnar ecosystem in Crystal.
 #
