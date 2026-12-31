@@ -148,6 +148,34 @@ module Arrow
       @large = [] of RawAllocation
     end
 
+    # Opens a scoped `MemoryPool`, yields it to the block, and trims all cached slabs
+    # back to the OS in an `ensure` block when the scope exits.
+    #
+    # ```
+    # Arrow::MemoryPool.open(limit_bytes: 16_i64 * 1024 * 1024) do |pool|
+    #   Arrow::AlignedBuffer.allocate(1024, pool: pool, zero: true) do |buf|
+    #     buf.size # => 1024
+    #   end
+    # end
+    # ```
+    def self.open(
+      limit_bytes : Int64? = nil,
+      max_cache_bytes : Int64? = nil,
+      max_large_cache_bytes : Int64? = nil,
+      & : MemoryPool -> U
+    ) : U forall U
+      pool = new(
+        limit_bytes: limit_bytes,
+        max_cache_bytes: max_cache_bytes,
+        max_large_cache_bytes: max_large_cache_bytes,
+      )
+      begin
+        yield pool
+      ensure
+        pool.trim_cache
+      end
+    end
+
     # Current bytes held by live allocations and manual reservations.
     def used_bytes : Int64
       @used_bytes.get

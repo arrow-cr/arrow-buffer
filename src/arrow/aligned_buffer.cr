@@ -151,6 +151,22 @@ module Arrow
       new(unchecked_allocation: alloc, byte_offset: 0_i64, byte_length: len)
     end
 
+    # Allocates a 64-byte aligned buffer, yields it to the block, and deterministically
+    # releases it back to `pool` when the block exits.
+    def self.allocate(
+      byte_length : Int,
+      pool : MemoryPool = MemoryPool.default,
+      zero : Bool = false,
+      & : AlignedBuffer -> U
+    ) : U forall U
+      buf = allocate(byte_length, pool: pool, zero: zero)
+      begin
+        yield buf
+      ensure
+        buf.release
+      end
+    end
+
     # Copies `bytes` into a newly allocated 64-byte aligned buffer from `pool`.
     def self.from_bytes(bytes : Bytes, pool : MemoryPool = MemoryPool.default) : AlignedBuffer
       buf = allocate(bytes.size, pool: pool, zero: false)
@@ -158,6 +174,21 @@ module Arrow
         AlignedLibC.memcpy(buf.data_ptr.as(Void*), bytes.to_unsafe.as(Void*), bytes.size.to_u64)
       end
       buf
+    end
+
+    # Copies `bytes` into a scoped 64-byte aligned buffer, yields it to the block, and
+    # releases it back to `pool` when the block exits.
+    def self.from_bytes(
+      bytes : Bytes,
+      pool : MemoryPool = MemoryPool.default,
+      & : AlignedBuffer -> U
+    ) : U forall U
+      buf = from_bytes(bytes, pool: pool)
+      begin
+        yield buf
+      ensure
+        buf.release
+      end
     end
 
     # Creates a bounded view over an existing allocation starting at `byte_offset`
@@ -307,6 +338,15 @@ module Arrow
       return if @address.swap(RELEASED, :relaxed) == RELEASED
       @allocation.release
     end
+
+    # Yields this buffer to the block and deterministically releases it when the block exits.
+    def use(& : AlignedBuffer -> U) : U forall U
+      begin
+        yield self
+      ensure
+        release
+      end
+    end
   end
 
   # Growable off-GC byte builder backed by `MemoryPool`.
@@ -339,6 +379,21 @@ module Arrow
         alloc = @pool.allocate_allocation(cap_req, zero: false)
         @allocation = alloc
         @capacity = alloc.capacity
+      end
+    end
+
+    # Opens a scoped `BufferBuilder`, yields it to the block, and releases any unfinished
+    # backing allocation when the block exits.
+    def self.open(
+      initial_capacity : Int = 64,
+      pool : MemoryPool = MemoryPool.default,
+      & : BufferBuilder -> U
+    ) : U forall U
+      builder = new(initial_capacity, pool: pool)
+      begin
+        yield builder
+      ensure
+        builder.release
       end
     end
 
