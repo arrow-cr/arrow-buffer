@@ -13,10 +13,14 @@ module Arrow
   module BytesUtil
     extend self
 
+    # First wyhash mixing secret constant.
     private WY_S0 = 0xa0761d6478bd642f_u64
+    # Second wyhash mixing secret constant.
     private WY_S1 = 0xe7037ed1a0b428db_u64
+    # Third wyhash mixing secret constant.
     private WY_S2 = 0x8ebc6af09c88c6e3_u64
 
+    # Loads an unaligned `UInt32` from `ptr`.
     @[AlwaysInline]
     private def load_u32(ptr : Pointer(UInt8)) : UInt32
       v = 0_u32
@@ -24,6 +28,7 @@ module Arrow
       v
     end
 
+    # Loads an unaligned `UInt64` from `ptr`.
     @[AlwaysInline]
     private def load_u64(ptr : Pointer(UInt8)) : UInt64
       v = 0_u64
@@ -31,6 +36,7 @@ module Arrow
       v
     end
 
+    # 128-bit multiply-and-XOR mixing step from wyhash.
     @[AlwaysInline]
     private def wymix(a : UInt64, b : UInt64) : UInt64
       r = a.to_u128 &* b.to_u128

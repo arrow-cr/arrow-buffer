@@ -16,25 +16,35 @@ module Arrow
   # token.cancelled? # => true
   # ```
   class CancellationToken
+    # Immutable monotonic/wall-clock deadline attached to a `CancellationToken`.
     private class Deadline
+      # Configured duration from creation until expiry.
       getter timeout : Time::Span
+      # Estimated wall-clock UTC time at expiry (informational).
       getter deadline_utc : Time
+      # Monotonic clock instant used to test expiry.
       getter instant : Time::Instant
 
+      # Captures the current wall-clock and monotonic instants plus `timeout`.
       def initialize(@timeout : Time::Span)
         @deadline_utc = Time.utc + @timeout
         @instant = Time.instant + @timeout
       end
 
+      # Returns `true` if the monotonic clock has reached or passed `#instant`.
       @[AlwaysInline]
       def passed? : Bool
         Time.instant >= @instant
       end
     end
 
+    # Lifecycle state of a `CancellationToken`.
     private enum State : UInt8
+      # Token has not been cancelled and has not timed out.
       Active
+      # Token was explicitly cancelled via `#cancel`.
       Cancelled
+      # Token's monotonic deadline elapsed before cancellation.
       TimedOut
     end
 
@@ -101,6 +111,7 @@ module Arrow
       raise_stopped(state) unless state.active?
     end
 
+    # Reads the current token state, transitioning `Active` to `TimedOut` if the deadline elapsed.
     @[AlwaysInline]
     private def current_state : State
       state = @state.get(:acquire)
@@ -111,6 +122,7 @@ module Arrow
       swapped ? State::TimedOut : previous
     end
 
+    # Raises `TimeoutError` or `CancelledError` corresponding to the non-active `state`.
     @[NoInline]
     private def raise_stopped(state : State) : NoReturn
       if state.timed_out?

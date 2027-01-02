@@ -664,6 +664,7 @@ module Arrow
       end
     end
 
+    # Typed implementation of `#gather_with_validity` parameterized over the index type `I`.
     private def gather_with_validity_typed(
       dst : Pointer(T),
       dict : Pointer(T),
@@ -778,6 +779,7 @@ module Arrow
       Arrow.keep_alive(self)
     end
 
+    # Fills `ptr[start_idx, count]` with `val`.
     @[AlwaysInline]
     private def fill_range(ptr : Pointer(T), start_idx : Int32, count : Int32, val : T) : Nil forall T
       i = 0
@@ -787,6 +789,7 @@ module Arrow
       end
     end
 
+    # Zeroes padding bits beyond `length` in the final 64-bit word of `words`.
     private def mask_trailing_bits(words : Pointer(UInt64), length : Int32) : Nil
       rem = length & 63
       if rem > 0
@@ -795,6 +798,7 @@ module Arrow
       end
     end
 
+    # Counts set (`1`) bits in `ptr[0...byte_len]` over `[bit_offset, bit_offset + length)`.
     private def count_set_bits(ptr : Pointer(UInt8), byte_len : Int64, bit_offset : Int32, length : Int32) : Int32
       return 0 if length == 0
 
@@ -1054,6 +1058,7 @@ module Arrow
       @capacity_bits = 0_i64
     end
 
+    # Sets `count` consecutive bits starting at `start_bit` in `ptr` to `1`.
     @[AlwaysInline]
     private def set_bits_range(ptr : Pointer(UInt8), start_bit : Int32, count : Int32) : Nil
       return if count <= 0
@@ -1111,6 +1116,7 @@ module Arrow
       end
     end
 
+    # Lazily allocates the backing bitmap buffer on the first null and backfills prior bits as valid (`1`).
     @[NoInline]
     private def materialize_bitmap_if_needed(target_bits : Int64) : Nil
       return unless @ptr.null?
@@ -1132,6 +1138,7 @@ module Arrow
       @capacity_bits = byte_len * 8_i64
     end
 
+    # Reallocates the backing bitmap buffer to hold at least `needed_bits` bits.
     @[NoInline]
     private def grow_bits(needed_bits : Int64) : Nil
       new_bits = Math.max(Math.max(@capacity_bits * 2_i64, needed_bits), 64_i64)
@@ -1151,6 +1158,7 @@ module Arrow
       @capacity_bits = new_bytes * 8_i64
     end
 
+    # Ensures the materialized bitmap buffer can store at least `needed_bits` bits.
     private def ensure_capacity(needed_bits : Int64) : Nil
       grow_bits(needed_bits) if needed_bits > @capacity_bits
     end

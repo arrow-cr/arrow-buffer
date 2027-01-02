@@ -103,12 +103,14 @@ module Arrow
     private class SlabLock
       @state = Atomic(UInt8).new(0_u8)
 
+      # Acquires the spinlock, falling back to `#lock_slow` on contention.
       @[AlwaysInline]
       def lock : Nil
         return if @state.swap(1_u8, :acquire) == 0_u8
         lock_slow
       end
 
+      # Spins briefly with `Intrinsics.pause` and yields to the scheduler until the lock is acquired.
       @[NoInline]
       private def lock_slow : Nil
         spins = 0
@@ -126,6 +128,7 @@ module Arrow
         end
       end
 
+      # Releases the spinlock.
       @[AlwaysInline]
       def unlock : Nil
         @state.set(0_u8, :release)
@@ -409,6 +412,7 @@ module Arrow
       end
     end
 
+    # Atomically reserves `capacity` bytes in `counter` up to `budget` and `@limit_bytes`.
     private macro reserve_cache_bytes(capacity, counter, budget)
       loop do
         cur_cached = {{counter}}.get(:relaxed)
@@ -427,6 +431,7 @@ module Arrow
       end
     end
 
+    # Pushes a detached `RawAllocation` into either its slab bucket or the large-buffer cache.
     @[AlwaysInline]
     private def push_cached(alloc : RawAllocation) : Nil
       if bucket = slab_bucket_for(alloc.capacity)
@@ -524,6 +529,8 @@ module Arrow
       freed
     end
 
+    # Allocates `capacity` bytes from the OS via anonymous `mmap` (for >= `MMAP_THRESHOLD`) or `posix_memalign`.
+    # Returns `{pointer, is_fresh_mmap}`.
     @[AlwaysInline]
     private def os_alloc(capacity : Int64) : {Pointer(Void), Bool}
       {% if flag?(:unix) %}
@@ -552,6 +559,7 @@ module Arrow
       {% end %}
     end
 
+    # Frees an OS allocation of `capacity` bytes via `munmap` (for >= `MMAP_THRESHOLD`) or `free`.
     @[AlwaysInline]
     protected def self.os_free_raw(ptr : Pointer(UInt8), capacity : Int64) : Nil
       {% if flag?(:unix) %}
@@ -567,11 +575,13 @@ module Arrow
       {% end %}
     end
 
+    # Instance wrapper delegating to `.os_free_raw`.
     @[AlwaysInline]
     private def os_free(ptr : Pointer(UInt8), capacity : Int64) : Nil
       MemoryPool.os_free_raw(ptr, capacity)
     end
 
+    # Atomically reserves `bytes` against `@used_bytes`, enforcing `@limit_bytes` and optionally trimming cache.
     private def reserve_internal(bytes : Int64, trim_excess_cache : Bool) : Nil
       return if bytes <= 0
 
@@ -603,6 +613,7 @@ module Arrow
       end
     end
 
+    # Atomically updates `@peak_bytes` if `current` exceeds the recorded high-water mark.
     private def update_peak(current : Int64) : Nil
       loop do
         peak = @peak_bytes.get(:relaxed)
@@ -644,6 +655,7 @@ module Arrow
       end
     end
 
+    # Returns the slab bucket index for a power-of-two `capacity` in `[64, MAX_SLAB_BYTES]`, or `nil`.
     @[AlwaysInline]
     private def slab_bucket_for(capacity : Int64) : Int32?
       return nil if capacity < ALIGNMENT || capacity > MAX_SLAB_BYTES

@@ -24,6 +24,7 @@ module Arrow
     class_getter? running = false
     @@finalized = Atomic(Int64).new(0_i64)
 
+    # Runs `block` with eager garbage collection and finalizer poisoning enabled.
     def self.run(& : -> T) : T forall T
       @@running = true
       begin
@@ -62,12 +63,16 @@ module Arrow
     end
   end
 
+  # Reopens `MemoryPool` to trigger `EagerGC.collect` before allocations and poison
+  # finalized buffers while `EagerGC.running?` is `true`.
   class MemoryPool
+    # Runs `EagerGC.collect` before delegating to the standard allocation path.
     protected def allocate_allocation(min_bytes : Int64, zero : Bool = false) : RawAllocation
       EagerGC.collect
       previous_def
     end
 
+    # Runs `EagerGC.collect` before delegating to the standard raw allocation path.
     def allocate_raw(min_bytes : Int64, zero : Bool = false) : {Pointer(UInt8), Int64}
       EagerGC.collect
       previous_def
