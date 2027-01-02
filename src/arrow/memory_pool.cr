@@ -4,8 +4,13 @@ require "./errors"
 module Arrow
   # :nodoc:
   lib AlignedLibC
-    fun posix_memalign(memptr : Void**, alignment : LibC::SizeT, size : LibC::SizeT) : LibC::Int
-    fun free(ptr : Void*) : Void
+    {% if flag?(:win32) %}
+      fun aligned_malloc = _aligned_malloc(size : LibC::SizeT, alignment : LibC::SizeT) : Void*
+      fun aligned_free = _aligned_free(ptr : Void*) : Void
+    {% else %}
+      fun posix_memalign(memptr : Void**, alignment : LibC::SizeT, size : LibC::SizeT) : LibC::Int
+      fun free(ptr : Void*) : Void
+    {% end %}
     fun memset(ptr : Void*, c : LibC::Int, n : LibC::SizeT) : Void*
     fun memcpy(dst : Void*, src : Void*, n : LibC::SizeT) : Void*
     fun memcmp(s1 : Void*, s2 : Void*, n : LibC::SizeT) : LibC::Int
@@ -21,10 +26,17 @@ module Arrow
   # Never freed; avoids OS allocator and slab mutex overhead for empty buffers.
   EMPTY_BUFFER_PTR = begin
     raw = Pointer(Void).null
-    rc = AlignedLibC.posix_memalign(pointerof(raw), ALIGNMENT.to_u64, ALIGNMENT.to_u64)
-    if rc != 0 || raw.null?
-      raise MemoryLimitError.new(ALIGNMENT, 0_i64, 0_i64, "Failed to allocate empty buffer sentinel")
-    end
+    {% if flag?(:win32) %}
+      raw = AlignedLibC.aligned_malloc(ALIGNMENT.to_u64, ALIGNMENT.to_u64)
+      if raw.null?
+        raise MemoryLimitError.new(ALIGNMENT, 0_i64, 0_i64, "Failed to allocate empty buffer sentinel")
+      end
+    {% else %}
+      rc = AlignedLibC.posix_memalign(pointerof(raw), ALIGNMENT.to_u64, ALIGNMENT.to_u64)
+      if rc != 0 || raw.null?
+        raise MemoryLimitError.new(ALIGNMENT, 0_i64, 0_i64, "Failed to allocate empty buffer sentinel")
+      end
+    {% end %}
     AlignedLibC.memset(raw, 0, ALIGNMENT.to_u64)
     raw.as(Pointer(UInt8))
   end
@@ -530,9 +542,14 @@ module Arrow
           return {mapped, true}
         end
       {% end %}
-      raw = Pointer(Void).null
-      rc = AlignedLibC.posix_memalign(pointerof(raw), ALIGNMENT.to_u64, capacity.to_u64)
-      rc == 0 ? {raw, false} : {Pointer(Void).null, false}
+      {% if flag?(:win32) %}
+        raw = AlignedLibC.aligned_malloc(capacity.to_u64, ALIGNMENT.to_u64)
+        {raw, false}
+      {% else %}
+        raw = Pointer(Void).null
+        rc = AlignedLibC.posix_memalign(pointerof(raw), ALIGNMENT.to_u64, capacity.to_u64)
+        rc == 0 ? {raw, false} : {Pointer(Void).null, false}
+      {% end %}
     end
 
     @[AlwaysInline]
@@ -543,7 +560,11 @@ module Arrow
           return
         end
       {% end %}
-      AlignedLibC.free(ptr.as(Void*))
+      {% if flag?(:win32) %}
+        AlignedLibC.aligned_free(ptr.as(Void*))
+      {% else %}
+        AlignedLibC.free(ptr.as(Void*))
+      {% end %}
     end
 
     @[AlwaysInline]
