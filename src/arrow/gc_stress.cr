@@ -23,12 +23,15 @@ require "./aligned_buffer"
   {% raise "-Darrow_gc_stress needs a Unix system" %}
 {% end %}
 
+# C bindings for `mprotect` used to quarantine finalized buffer pages under `-Darrow_gc_stress`.
 lib LibC
+  # Changes memory protection on `[addr, addr + len)` to `prot`.
   fun arrow_mprotect = mprotect(addr : Void*, len : SizeT, prot : Int) : Int
 end
 
 module Arrow
   # :nodoc:
+  # Quarantine and signal-handling harness for `-Darrow_gc_stress`.
   module GCStress
     # Finalized buffers kept inaccessible. Older ones are unmapped to limit the memory
     # and the number of mappings, of which Linux allows a process 65,530.
@@ -61,6 +64,7 @@ module Arrow
       @@finalized.get
     end
 
+    # Installs `SIGSEGV`/`SIGBUS` handlers and activates GC stress mode.
     def self.start : Nil
       action = LibC::Sigaction.new
       action.sa_flags = LibC::SA_ONSTACK | LibC::SA_SIGINFO
@@ -76,6 +80,7 @@ module Arrow
       {% end %}
     end
 
+    # Clears residual stack pointers and triggers a garbage collection when enabled.
     def self.collect : Nil
       return unless @@enabled
       clear_stack
@@ -90,6 +95,7 @@ module Arrow
       Intrinsics.memset(unused.to_unsafe.as(Void*), 0_u8, 4096, true)
     end
 
+    # Counts GC heap allocations and triggers a collection every `@@every` allocations.
     def self.heap_allocation : Nil
       return if @@every == 0
       @@countdown &-= 1
@@ -107,6 +113,8 @@ module Arrow
       LibC.munmap(Pointer(Void).new(old[0]), old[1]) unless old[0] == 0
     end
 
+    # Signal handler for `SIGSEGV`/`SIGBUS` that reports accesses to quarantined buffers
+    # and restores read/write permissions so execution can continue.
     private def self.handle(signal, info, data) : Nil
       address = info.value.si_addr.address
       QUARANTINE.times do |i|
@@ -125,7 +133,9 @@ module Arrow
     end
   end
 
+  # Reopens `RawAllocation` to quarantine finalized pages instead of unmapping them.
   class RawAllocation
+    # Detaches the buffer pointer and marks its pages inaccessible via `GCStress.quarantine`.
     def release_from_finalizer : Nil
       return if @capacity == 0 || @pointer.null?
       pointer = @pointer
@@ -137,17 +147,21 @@ module Arrow
     end
   end
 
+  # Reopens `MemoryPool` to force page-isolated `mmap` allocations and eager GC under `-Darrow_gc_stress`.
   class MemoryPool
+    # Runs `GCStress.collect` before delegating to the standard allocation path.
     protected def allocate_allocation(min_bytes : Int64, zero : Bool = false) : RawAllocation
       GCStress.collect
       previous_def
     end
 
+    # Runs `GCStress.collect` before delegating to the standard raw allocation path.
     def allocate_raw(min_bytes : Int64, zero : Bool = false) : {Pointer(UInt8), Int64}
       GCStress.collect
       previous_def
     end
 
+    # Decrements live allocation count and reserved bytes for a finalized buffer without freeing its pages.
     protected def forget_from_finalizer(capacity : Int64) : Nil
       @live_allocations.sub(1_i64, :relaxed)
       unreserve(capacity)
@@ -161,12 +175,14 @@ module Arrow
       pages == LibC::MAP_FAILED ? {Pointer(Void).null, false} : {pages, true}
     end
 
+    # Unmaps a page-isolated allocation back to the OS.
     protected def self.os_free_raw(ptr : Pointer(UInt8), capacity : Int64) : Nil
       LibC.munmap(ptr.as(Void*), capacity)
     end
   end
 end
 
+# Reopens `GC` to hook heap allocations when `-Darrow_gc_stress` is enabled.
 module GC
   # :nodoc:
   def self.malloc(size : LibC::SizeT) : Void*

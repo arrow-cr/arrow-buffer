@@ -2,8 +2,11 @@ require "./memory_pool"
 
 module Arrow
   # :nodoc:
+  # Reference-counted owner of a 64-byte aligned off-GC memory region.
   class RawAllocation
+    # Raw pointer to the start of the underlying allocation.
     getter pointer : Pointer(UInt8)
+    # Total capacity of the underlying allocation in bytes.
     getter capacity : Int64
 
     @pool : MemoryPool?
@@ -13,34 +16,41 @@ module Arrow
       @found_unused = false
     {% end %}
 
+    # Returns a zero-capacity sentinel allocation backed by `EMPTY_BUFFER_PTR`.
     def self.empty(pool : MemoryPool = MemoryPool.default) : RawAllocation
       new(EMPTY_BUFFER_PTR, 0_i64, pool)
     end
 
+    # Creates an inactive allocation wrapper with refcount `0` for slab/large-buffer caching.
     protected def self.new_cached(pointer : Pointer(UInt8), capacity : Int64) : RawAllocation
       new(pointer, capacity, nil, initial_refcount: 0)
     end
 
+    # Initializes a `RawAllocation` wrapping `pointer` of `capacity` bytes owned by `pool`.
     def initialize(@pointer : Pointer(UInt8), @capacity : Int64, @pool : MemoryPool?, initial_refcount : Int32 = 1)
       @refcount = Atomic(Int32).new(initial_refcount)
     end
 
+    # Returns the owning `MemoryPool`, falling back to `MemoryPool.default` when detached.
     @[AlwaysInline]
     def pool : MemoryPool
       @pool || MemoryPool.default
     end
 
+    # Reattaches a slab-cached allocation to `pool` and resets its refcount to `1`.
     @[AlwaysInline]
     protected def reactivate(pool : MemoryPool) : Nil
       @pool = pool
       @refcount.set(1, :relaxed)
     end
 
+    # Detaches this allocation from its `MemoryPool` before storing it in a slab cache.
     @[AlwaysInline]
     protected def deactivate_into_slab : Nil
       @pool = nil
     end
 
+    # Clears and returns the raw pointer, detaching ownership from this wrapper.
     @[AlwaysInline]
     protected def detach_pointer : Pointer(UInt8)
       ptr = @pointer
@@ -49,11 +59,13 @@ module Arrow
       ptr
     end
 
+    # Returns the current atomic reference count.
     @[AlwaysInline]
     def refcount : Int32
       @refcount.get(:relaxed)
     end
 
+    # Increments the reference count. Raises `Arrow::Error` if already freed.
     @[AlwaysInline]
     def retain : Nil
       return if @capacity == 0
@@ -61,6 +73,8 @@ module Arrow
       raise Error.new("Attempted to retain a freed RawAllocation") if prev <= 0
     end
 
+    # Decrements the reference count and recycles or frees the memory when it reaches `0`.
+    # Raises `Arrow::Error` on double release.
     @[AlwaysInline]
     def release : Nil
       return if @capacity == 0
@@ -134,6 +148,7 @@ module Arrow
     # tells whether they may still be read.
     @address : Atomic(UInt64)
 
+    # Sentinel address stored in `@address` after `#release` has been called.
     private RELEASED = UInt64::MAX
 
     # Allocates a new 64-byte aligned buffer of `byte_length` bytes from `pool`.
@@ -208,6 +223,7 @@ module Arrow
       @address = Atomic(UInt64).new((@allocation.pointer + @byte_offset).address)
     end
 
+    # Internal constructor skipping bounds checks when the caller has already verified them.
     protected def initialize(*, unchecked_allocation @allocation : RawAllocation, @byte_offset : Int64, @byte_length : Int64)
       @address = Atomic(UInt64).new((@allocation.pointer + @byte_offset).address)
     end
@@ -251,6 +267,7 @@ module Arrow
       Pointer(UInt8).new(address)
     end
 
+    # Raises `ReleasedError` when a released buffer handle is dereferenced.
     @[NoInline]
     private def raise_released : NoReturn
       raise ReleasedError.new("AlignedBuffer of #{@byte_length} bytes was used after its release")
@@ -558,6 +575,7 @@ module Arrow
       end
     end
 
+    # Number of elements currently written into this builder.
     @[AlwaysInline]
     def size : Int32
       @length
@@ -575,6 +593,7 @@ module Arrow
       @capacity
     end
 
+    # Returns `true` if no elements have been appended.
     @[AlwaysInline]
     def empty? : Bool
       @length == 0
@@ -636,21 +655,25 @@ module Arrow
       grow(needed) if needed > @capacity.to_i64
     end
 
+    # Reads the element at `index` without bounds checking.
     @[AlwaysInline]
     def unsafe_fetch(index : Int) : T
       @ptr[index]
     end
 
+    # Writes `value` at `index` without bounds checking.
     @[AlwaysInline]
     def unsafe_put(index : Int, value : T)
       @ptr[index] = value
     end
 
+    # Returns the element at `index`, raising `IndexOutOfBoundsError` if out of range.
     @[AlwaysInline]
     def [](index : Int) : T
       fetch(index) { raise IndexOutOfBoundsError.new("TypedBufferBuilder index #{index} out of bounds for size #{@length}") }
     end
 
+    # Sets the element at `index` to `value`, raising `IndexOutOfBoundsError` if out of range.
     @[AlwaysInline]
     def []=(index : Int, value : T) : T
       idx = check_index_out_of_bounds(index) do
@@ -660,6 +683,7 @@ module Arrow
       value
     end
 
+    # Hashes this builder by object identity.
     def hash(hasher)
       hasher.reference(self)
     end
@@ -710,6 +734,7 @@ module Arrow
       end
     end
 
+    # Reallocates the backing buffer to hold at least `needed` elements.
     @[NoInline]
     private def grow(needed : Int64) : Nil
       if needed > Int32::MAX
@@ -759,19 +784,23 @@ module Arrow
       @builder = BufferBuilder.new(initial_capacity, pool: pool)
     end
 
+    # Always raises `IO::Error` because `AlignedBufferIO` is write-only.
     def read(slice : Bytes) : Int32
       raise IO::Error.new("AlignedBufferIO is write-only")
     end
 
+    # Appends `slice` to the underlying `BufferBuilder`.
     def write(slice : Bytes) : Nil
       @builder.append(slice)
     end
 
+    # Appends a single `byte` to the underlying `BufferBuilder`.
     @[AlwaysInline]
     def write_byte(byte : UInt8) : Nil
       @builder.append_value(byte)
     end
 
+    # Returns the current write position in bytes.
     def pos : Int64
       @builder.byte_length
     end
