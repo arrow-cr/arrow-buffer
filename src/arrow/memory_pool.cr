@@ -9,8 +9,8 @@ module Arrow
       fun aligned_free = _aligned_free(ptr : Void*) : Void
     {% else %}
       fun posix_memalign(memptr : Void**, alignment : LibC::SizeT, size : LibC::SizeT) : LibC::Int
-      fun free(ptr : Void*) : Void
     {% end %}
+    fun free(ptr : Void*) : Void
     fun memset(ptr : Void*, c : LibC::Int, n : LibC::SizeT) : Void*
     fun memcpy(dst : Void*, src : Void*, n : LibC::SizeT) : Void*
     fun memcmp(s1 : Void*, s2 : Void*, n : LibC::SizeT) : LibC::Int
